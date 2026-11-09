@@ -347,7 +347,7 @@ Plans:
 - Embedder resolved: FluidAudio CAM++ (`CampPlusEmbedder`, 192-d, public repo, 16.6 MB, beta). Nemotron 3 has no identity embeddings; Radnyk ECAPA profiles are not compatible and are not imported
 - Owner decisions: naming both live and in saved meetings; every rename saves the voice automatically (no prompt)
 - Embeddings are computed live (meeting audio is not saved) and stored per meeting; matching threshold calibrated on real recordings in Plan 06
-**Plans**: 6 plans
+**Plans**: 7 plans
 
 Plans:
 - [x] 14-01-PLAN.md — `SpeakerEmbedder` + CAM++ adapter, `VoiceSampleCollector`, `VoiceMatcher`, TDD (VOICE-02, VOICE-03)
@@ -356,6 +356,7 @@ Plans:
 - [x] 14-04-PLAN.md — Rename popover in bubble headers, rename/merge semantics, auto-save voice (VOICE-01, VOICE-02)
 - [x] 14-05-PLAN.md — Voices tab in Settings: list, rename, merge, delete (VOICE-04)
 - [ ] 14-06-PLAN.md — Threshold calibration + manual verification (VOICE-01..04)
+- [ ] 14-07-PLAN.md — Short replies no longer fall into "Other": lower/relative Reconciler threshold, single-speaker rows always attributed (REC-04; owner report 2026-11-06)
 
 #### Phase 15: Shared Model Storage
 
@@ -379,6 +380,46 @@ Plans:
 - [ ] 15-02-PLAN.md — All model download/load paths on the shared root; tokenizers etc. stay per user (MODELS-01, MODELS-02)
 - [ ] 15-03-PLAN.md — Migration of existing per-user models by move; Settings/onboarding text (MODELS-03, MODELS-04)
 - [ ] 15-04-PLAN.md — Manual verification with two macOS accounts (MODELS-01..04)
+
+---
+
+#### Phase 16: Parakeet Streaming Session Race (crash fix)
+
+**Goal**: 1.1.0 no longer crashes in `StreamingEouAsrManager.deinit` during meetings
+**Depends on**: none (bug fix; independent of 14 and 15)
+**Requirements**: STAB-01
+**Scope notes (2026-11-06)**:
+- Three crashes on 1.1.0 on 2026-11-06; saved report: `swift_defaultActor_destroy` fatal error from `ParakeetVoiceToTextModel.startStreamingSession` ← `MeetingRecorder.handleMicLevelUpdate`
+- Root cause: unsynchronised `streamingSessionMic` and text dictionaries on a plain-class singleton, touched in parallel by start/feed/finalize/stop tasks; see `16-CONTEXT.md`
+- Morning CoreML/Metal assert crashes were on 1.0.50 — out of scope
+**Success Criteria** (what must be TRUE):
+
+1. Concurrent start/feed/finalize/stop of a streaming session cannot crash and never creates two sessions per source
+2. Stress test passes, including a Thread Sanitizer run
+3. A ≥ 1 h real meeting with quick mic turn-taking and a few days of normal use pass without a crash
+**Plans**: 2 plans
+
+Plans:
+- [x] 16-01-PLAN.md — `ParakeetStreamingSessions` actor, single-flight start, detach-before-teardown, stress test, WhisperKit audit (STAB-01)
+- [ ] 16-02-PLAN.md — Manual verification in real meetings (STAB-01)
+
+---
+
+#### Phase 17: Voice Consistency Check
+
+**Goal**: When the diarizer puts a new voice into an existing speaker slot, the app notices and keeps names, renames and saved voices correct
+**Depends on**: Phase 14
+**Requirements**: VOICE-05, VOICE-06
+**Scope notes (2026-11-06)**:
+- Owner report: meeting with 5+ people, a new voice labelled as Speaker 1; renaming it renamed the earlier rows too. Nemotron 3 has 8 slots — this is a streaming merge, not a hard limit
+- Root cause on our side: slot = person everywhere (Reconciler label, rename, identity lock, voice samples); see `17-CONTEXT.md`
+- Approach accepted in principle: per-turn CAM++ check against the slot's voice → virtual speaker; manual "rename from here"; no auto-save of a mixed voice
+**Success Criteria** (what must be TRUE):
+
+1. A different voice inside one Nemotron slot gets its own speaker label in a 5+ speaker meeting
+2. Renaming one speaker does not rename rows of a different voice that shared its slot
+3. A slot with mixed voices does not produce a saved voice profile
+**Plans**: TBD (research first: CAM++ thresholds on short call-audio turns, CPU cost)
 
 ---
 
@@ -407,8 +448,10 @@ Unscheduled ideas live in `.planning/IDEAS.md` (currently: Parakeet model folder
 | 11.4 Nemotron 3 Diarizer             | v1.2      | 4/4            | Complete    | 2026-10-14 |
 | 13. Reconciler — Async Enrichment    | v1.2      | 5/5            | Complete    | 2026-10-15 |
 | 12. Chat Bubble UI                   | v1.2      | 3/3            | Complete    | 2026-10-15 |
-| 14. Voice Profiles                   | v1.2      | 5/6            | Calibration/UAT pending | -          |
+| 14. Voice Profiles                   | v1.2      | 5/7            | Calibration/UAT pending | -          |
 | 15. Shared Model Storage             | v1.2      | 0/4            | Planned     | -          |
+| 16. Parakeet Streaming Race (crash)  | v1.2      | 1/2            | In progress | -          |
+| 17. Voice Consistency Check          | v1.2      | 0/?            | Context     | -          |
 
 \* Code complete and focused verification green; warning-clean build remains open carry-over work.
 
@@ -417,3 +460,5 @@ Unscheduled ideas live in `.planning/IDEAS.md` (currently: Parakeet model folder
 _Roadmap created: 2026-03-21_
 _v1.1 section added: 2026-03-22 — Speaker Diarization milestone (Phases 6-10)_
 _v1.2 revised: 2026-10-13 — inserted Phases 11.3, 11.4; added Phase 14; execution order 11.3 → 11.4 → 13 → 12 → 14_
+_Phase 16 added: 2026-11-06 — crash fix for Parakeet streaming session race on 1.1.0_
+_Plan 14-07 and Phase 17 added: 2026-11-06 — short replies in "Other"; new voice merged into an existing slot_

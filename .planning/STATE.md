@@ -32,7 +32,10 @@ Phase: 13 (Reconciler) — COMPLETE 2026-10-15. UAT 8/9 PASS (owner); step 9 (no
 Phase: 12 (Chat Bubble UI) — COMPLETE 2026-10-15. UAT 8/8 PASS (owner). Bubbles in live and saved transcripts; stable speaker colours
 Phase: 14 (Voice Profiles) — IMPLEMENTED plans 01–05 on 2026-10-15: CAM++, local profiles, live/saved naming, automatic matching and Voices Settings. 138 tests pass; Debug build succeeds.
 Phase: 15 (Shared Model Storage) — PLANNED 2026-10-15: 4 plans in `.planning/phases/15-shared-model-storage/`; independent of 14, can run in parallel with 14 calibration
-Next: owner tests Phase 14 (14-06 open); execute 15-01 → 15-04
+Phase: 16 (Parakeet Streaming Race) — Plan 16-01 IMPLEMENTED 2026-11-09: ParakeetStreamingSessions actor, single-flight start, detach-before-teardown, stress & TSan tests pass, WhisperKit audited. Plan 16-02 (manual UAT in real meetings) pending
+Plan 14-07 — ADDED 2026-11-06: short replies land in "Other" (Reconciler 0.6 s threshold); owner wants a lower threshold too
+Phase: 17 (Voice Consistency Check) — CONTEXT 2026-11-06: new voice merged into an existing Nemotron slot in a 5+ speaker meeting, rename spread to earlier rows; per-turn CAM++ check proposed; research next
+Next: 16-02 manual UAT in real meetings; owner tests Phase 14 (14-06 open, 14-07 to execute); execute 15-01 → 15-04
 
 ### Resume 2026-10-13 (after pause since 2026-04-20)
 
