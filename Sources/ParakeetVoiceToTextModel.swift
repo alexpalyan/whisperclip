@@ -2,12 +2,145 @@ import Foundation
 import AVFoundation
 import FluidAudio
 
+/// Manages a single active streaming ASR session for an AudioSource.
+///
+/// Encapsulates `StreamingEouAsrManager` and serializes `process`, `finish`,
+/// and `teardown` calls via an internal FIFO task chain (`processingChain`).
+/// This prevents FluidAudio actor re-entrancy from allowing `reset()` to
+/// wipe encoder states while a `processChunkAndDecode` is in flight.
+actor ParakeetStreamingSession {
+    nonisolated let id = UUID()
+    let source: AudioSource
+    private let manager: StreamingEouAsrManager
+    private(set) var isTornDown: Bool = false
+    private var inFlightProcessingCount = 0
+    private var idleWaiters: [CheckedContinuation<Void, Never>] = []
+    private var latestText: String = ""
+    private var finalizedText: String? = nil
+    private var currentTokenCallback: (@MainActor @Sendable (String) -> Void)?
+    private var didSetupCallbacks = false
+
+    init(source: AudioSource, manager: StreamingEouAsrManager) {
+        self.source = source
+        self.manager = manager
+    }
+
+    func setupCallbacks(onEOU: (@MainActor @Sendable (AudioSource) -> Void)?) async {
+        guard !didSetupCallbacks else { return }
+        didSetupCallbacks = true
+        let source = self.source
+        await manager.setPartialCallback { [weak self] text in
+            guard let self else { return }
+            Task {
+                await self.handlePartial(text)
+            }
+        }
+        await manager.setEouCallback { _ in
+            Task { @MainActor in
+                onEOU?(source)
+            }
+        }
+    }
+
+    func setTokenCallback(_ callback: @escaping @MainActor @Sendable (String) -> Void) {
+        self.currentTokenCallback = callback
+    }
+
+    private func handlePartial(_ text: String) {
+        guard !isTornDown else { return }
+        latestText = text
+        if let onToken = currentTokenCallback {
+            let truncated = applyLastWordTruncation(text)
+            Task { @MainActor in
+                onToken(truncated)
+            }
+        }
+    }
+
+    func process(samples: [Float]) async throws {
+        guard !isTornDown else {
+            throw CancellationError()
+        }
+        let buffer = try ParakeetVoiceToTextModel.audioBuffer(from: samples)
+        inFlightProcessingCount += 1
+        defer {
+            inFlightProcessingCount -= 1
+            if inFlightProcessingCount == 0 && !idleWaiters.isEmpty {
+                let waiters = idleWaiters
+                idleWaiters.removeAll()
+                for waiter in waiters {
+                    waiter.resume()
+                }
+            }
+        }
+        _ = try await manager.process(audioBuffer: buffer)
+    }
+
+    private func waitUntilIdle() async {
+        guard inFlightProcessingCount > 0 else { return }
+        await withCheckedContinuation { continuation in
+            idleWaiters.append(continuation)
+        }
+    }
+
+    var bestText: String? {
+        if let finalized = finalizedText?.trimmingCharacters(in: .whitespacesAndNewlines), !finalized.isEmpty {
+            return finalized
+        }
+        let latest = latestText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return latest.isEmpty ? nil : latest
+    }
+
+    var currentFinalizedText: String? {
+        if let finalized = finalizedText?.trimmingCharacters(in: .whitespacesAndNewlines), !finalized.isEmpty {
+            return finalized
+        }
+        return nil
+    }
+
+    func setFinalizedText(_ text: String) {
+        finalizedText = text
+        latestText = text
+    }
+
+    func finish() async throws -> String {
+        if let finalized = currentFinalizedText {
+            return finalized
+        }
+
+        await waitUntilIdle()
+        guard !isTornDown else {
+            return currentFinalizedText ?? latestText
+        }
+        if let finalized = currentFinalizedText {
+            return finalized
+        }
+        let transcript = try await manager.finish().trimmingCharacters(in: .whitespacesAndNewlines)
+        if !transcript.isEmpty {
+            finalizedText = transcript
+            latestText = transcript
+        }
+        return currentFinalizedText ?? latestText
+    }
+
+    func teardown() async {
+        guard !isTornDown else { return }
+        isTornDown = true
+        // Wait for all in-flight process() chunks to finish completely before touching states.
+        await waitUntilIdle()
+        if finalizedText == nil {
+            _ = try? await manager.finish()
+        }
+        await manager.reset()
+    }
+}
+
+/// Actor managing the collection of per-source streaming sessions.
 actor ParakeetStreamingSessions {
-    private var sessions: [AudioSource: StreamingEouAsrManager] = [:]
-    private var starting: [AudioSource: Task<StreamingEouAsrManager, Error>] = [:]
+    private var sessions: [AudioSource: ParakeetStreamingSession] = [:]
+    private var starting: [AudioSource: Task<ParakeetStreamingSession, Error>] = [:]
     private var startGenerations: [AudioSource: UUID] = [:]
-    private var latestText: [AudioSource: String] = [:]
-    private var finalizedText: [AudioSource: String] = [:]
+    private var lastFinalizedText: [AudioSource: String] = [:]
 
     var activeSessionCount: Int {
         sessions.count
@@ -17,7 +150,9 @@ actor ParakeetStreamingSessions {
         sessions[source] != nil ? 1 : 0
     }
 
-    func session(for source: AudioSource) async -> StreamingEouAsrManager? {
+    /// Returns the active session for the given source, or awaits an in-flight starting session.
+    /// Does not start a new session if none is active or starting.
+    func session(for source: AudioSource) async -> ParakeetStreamingSession? {
         if let existing = sessions[source] {
             return existing
         }
@@ -29,8 +164,9 @@ actor ParakeetStreamingSessions {
 
     func session(
         for source: AudioSource,
+        onEOU: (@MainActor @Sendable (AudioSource) -> Void)? = nil,
         loader: @escaping @Sendable () async throws -> StreamingEouAsrManager
-    ) async throws -> StreamingEouAsrManager {
+    ) async throws -> ParakeetStreamingSession {
         if let existing = sessions[source] {
             return existing
         }
@@ -38,82 +174,79 @@ actor ParakeetStreamingSessions {
             return try await inFlight.value
         }
 
-        latestText[source] = ""
-        finalizedText[source] = ""
-
         let generation = UUID()
         startGenerations[source] = generation
 
         let task = Task {
-            try await loader()
+            let manager = try await loader()
+            let session = ParakeetStreamingSession(source: source, manager: manager)
+            await session.setupCallbacks(onEOU: onEOU)
+            return session
         }
         starting[source] = task
 
         do {
-            let manager = try await task.value
-            if startGenerations[source] == generation {
-                starting[source] = nil
-                sessions[source] = manager
+            let session = try await task.value
+            guard startGenerations[source] == generation else {
+                // Detach was called while loader was running.
+                // Tear down the newly loaded session and throw CancellationError to avoid an orphan session.
+                Task { await session.teardown() }
+                throw CancellationError()
             }
-            return manager
+            starting[source] = nil
+            sessions[source] = session
+            return session
         } catch {
             if startGenerations[source] == generation {
                 starting[source] = nil
+                startGenerations.removeValue(forKey: source)
             }
             throw error
         }
     }
 
-    func detach(_ source: AudioSource) async -> StreamingEouAsrManager? {
+    func detach(_ source: AudioSource) async -> ParakeetStreamingSession? {
         startGenerations.removeValue(forKey: source)
         let inFlight = starting.removeValue(forKey: source)
         inFlight?.cancel()
         let existing = sessions.removeValue(forKey: source)
-        latestText[source] = nil
-        finalizedText[source] = nil
 
         if let existing {
             return existing
         }
-        if let inFlight {
-            return try? await inFlight.value
+        if let inFlight, let session = try? await inFlight.value {
+            return session
         }
         return nil
     }
 
-    func setLatest(_ text: String, for source: AudioSource) {
-        latestText[source] = text
-    }
-
-    func setFinalized(_ text: String, for source: AudioSource) {
-        finalizedText[source] = text
-        latestText[source] = text
-    }
-
-    func best(source: AudioSource) -> String? {
-        let finalized = finalizedText[source]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if !finalized.isEmpty {
-            return finalized
+    func best(source: AudioSource) async -> String? {
+        if let session = sessions[source] {
+            return await session.bestText
         }
-        let latest = latestText[source]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if !latest.isEmpty {
-            return latest
-        }
-        return nil
+        return lastFinalizedText[source]
     }
 
-    func finalized(source: AudioSource) -> String? {
-        let finalized = finalizedText[source]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return finalized.isEmpty ? nil : finalized
+    func finalized(source: AudioSource) async -> String? {
+        if let session = sessions[source] {
+            return await session.currentFinalizedText
+        }
+        return lastFinalizedText[source]
+    }
+
+    func setFinalized(_ text: String, for source: AudioSource) async {
+        lastFinalizedText[source] = text
+        if let session = sessions[source] {
+            await session.setFinalizedText(text)
+        }
     }
 
     func reset(source: AudioSource) {
-        latestText[source] = nil
-        finalizedText[source] = nil
+        lastFinalizedText[source] = nil
     }
 }
 
-class ParakeetVoiceToTextModel: VoiceToTextProtocol {
+final class ParakeetVoiceToTextModel: VoiceToTextProtocol, @unchecked Sendable {
     static let shared = ParakeetVoiceToTextModel()
     private var manager: AsrManager?
     let streaming = ParakeetStreamingSessions()
@@ -238,26 +371,21 @@ class ParakeetVoiceToTextModel: VoiceToTextProtocol {
         _ = try await getOrStartSession(for: source)
     }
 
-    private func getOrStartSession(for source: AudioSource) async throws -> StreamingEouAsrManager {
-        try await streaming.session(for: source) { [weak self] in
+    private func getOrStartSession(for source: AudioSource) async throws -> ParakeetStreamingSession {
+        let onEOU = self.onEOU
+        return try await streaming.session(for: source, onEOU: onEOU) { [weak self] in
             guard let self else {
                 throw NSError(domain: "Transcriber", code: -1,
                               userInfo: [NSLocalizedDescriptionKey: "Parakeet model deallocated"])
             }
-            return try await self.createStreamingSession(source: source)
+            return try await self.createStreamingManager()
         }
     }
 
-    private func createStreamingSession(source: AudioSource) async throws -> StreamingEouAsrManager {
-        let session = StreamingEouAsrManager(chunkSize: .ms160)
-        await session.setPartialCallback { _ in }
-        await session.setEouCallback { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.onEOU?(source)
-            }
-        }
-        try await session.loadModels(from: streamingModelsDirectory())
-        return session
+    private func createStreamingManager() async throws -> StreamingEouAsrManager {
+        let manager = StreamingEouAsrManager(chunkSize: .ms160)
+        try await manager.loadModels(from: streamingModelsDirectory())
+        return manager
     }
 
     func feedFragment(
@@ -267,20 +395,12 @@ class ParakeetVoiceToTextModel: VoiceToTextProtocol {
     ) async throws {
         guard !samples.isEmpty else { return }
         let session = try await getOrStartSession(for: source)
-
-        let streaming = self.streaming
-        await session.setPartialCallback { text in
-            Task {
-                await streaming.setLatest(text, for: source)
-            }
-            let truncatedText = applyLastWordTruncation(text)
-            Task { @MainActor in
-                onToken(truncatedText)
-            }
+        await session.setTokenCallback(onToken)
+        do {
+            try await session.process(samples: samples)
+        } catch is CancellationError {
+            // Session was stopped while fragment was in flight
         }
-
-        let buffer = try audioBuffer(from: samples)
-        _ = try await session.process(audioBuffer: buffer)
     }
 
     func bestStreamingText(source: AudioSource) async -> String? {
@@ -296,7 +416,13 @@ class ParakeetVoiceToTextModel: VoiceToTextProtocol {
             return await bestStreamingText(source: source)
         }
 
-        let transcript = try await session.finish().trimmingCharacters(in: .whitespacesAndNewlines)
+        let transcript: String
+        do {
+            transcript = try await session.finish()
+        } catch is CancellationError {
+            return await bestStreamingText(source: source)
+        }
+
         if !transcript.isEmpty {
             await streaming.setFinalized(transcript, for: source)
             return transcript
@@ -323,12 +449,9 @@ class ParakeetVoiceToTextModel: VoiceToTextProtocol {
     }
 
     func stopStreamingSession(source: AudioSource) async throws {
-        let wasFinalized = await streaming.finalized(source: source) != nil
-        guard let session = await streaming.detach(source) else { return }
-        if !wasFinalized {
-            _ = try? await session.finish()
-        }
-        await session.reset()
+        guard let detached = await streaming.detach(source) else { return }
+        await detached.teardown()
+        await streaming.reset(source: source)
     }
 
     private func streamingModelsDirectory() -> URL {
@@ -355,7 +478,7 @@ class ParakeetVoiceToTextModel: VoiceToTextProtocol {
         return result.text
     }
 
-    private func audioBuffer(from samples: [Float]) throws -> AVAudioPCMBuffer {
+    static func audioBuffer(from samples: [Float]) throws -> AVAudioPCMBuffer {
         let format = AVAudioFormat(
             commonFormat: .pcmFormatFloat32,
             sampleRate: 16000,

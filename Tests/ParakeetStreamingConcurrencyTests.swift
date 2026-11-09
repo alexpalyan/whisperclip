@@ -17,7 +17,7 @@ final class ParakeetStreamingConcurrencyTests: XCTestCase {
         }
         let counter = Counter()
 
-        await withTaskGroup(of: StreamingEouAsrManager.self) { group in
+        await withTaskGroup(of: ParakeetStreamingSession.self) { group in
             for _ in 0..<20 {
                 group.addTask {
                     try! await streaming.session(for: .microphone) {
@@ -32,40 +32,102 @@ final class ParakeetStreamingConcurrencyTests: XCTestCase {
         XCTAssertEqual(counter.count, 1, "Loader should be invoked exactly once for 20 concurrent start calls")
         let count = await streaming.sessionCount(for: .microphone)
         XCTAssertEqual(count, 1, "Actor should hold exactly 1 session")
+        let activeCount = await streaming.activeSessionCount
+        XCTAssertEqual(activeCount, 1, "Total active session count should be 1")
     }
 
     func testSessionDetachAndReload() async throws {
         let streaming = ParakeetStreamingSessions()
-        let manager1 = try await streaming.session(for: .microphone) {
+        let session1 = try await streaming.session(for: .microphone) {
             StreamingEouAsrManager(chunkSize: .ms160)
         }
         let detached = await streaming.detach(.microphone)
         XCTAssertNotNil(detached)
         let sessionCount = await streaming.sessionCount(for: .microphone)
         XCTAssertEqual(sessionCount, 0)
+        let activeCount = await streaming.activeSessionCount
+        XCTAssertEqual(activeCount, 0)
 
-        let manager2 = try await streaming.session(for: .microphone) {
+        let session2 = try await streaming.session(for: .microphone) {
             StreamingEouAsrManager(chunkSize: .ms160)
         }
-        XCTAssertFalse(manager1 === manager2)
+        XCTAssertFalse(session1.id == session2.id)
     }
 
-    func testStreamingSessionsTextIsolation() async {
+    func testDetachDuringSlowLoaderThrowsCancellationAndLeavesNoOrphan() async throws {
         let streaming = ParakeetStreamingSessions()
-        await streaming.setLatest("hello wor", for: .microphone)
-        var best = await streaming.best(source: .microphone)
-        XCTAssertEqual(best, "hello wor")
+        let startTask = Task<ParakeetStreamingSession, Error> {
+            try await streaming.session(for: .microphone) {
+                try await Task.sleep(nanoseconds: 100_000_000)
+                return StreamingEouAsrManager(chunkSize: .ms160)
+            }
+        }
 
-        await streaming.setFinalized("hello world", for: .microphone)
-        best = await streaming.best(source: .microphone)
+        // Give the task a moment to enter loader
+        try await Task.sleep(nanoseconds: 10_000_000)
+
+        // Detach while loader is still running
+        _ = await streaming.detach(.microphone)
+
+        do {
+            _ = try await startTask.value
+            XCTFail("Start task should have thrown CancellationError because it was detached during loading")
+        } catch is CancellationError {
+            // Expected
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+
+        let sessionCount = await streaming.sessionCount(for: .microphone)
+        XCTAssertEqual(sessionCount, 0, "No orphan session should be stored in sessions dictionary")
+        let activeCount = await streaming.activeSessionCount
+        XCTAssertEqual(activeCount, 0, "Active session count must be 0")
+    }
+
+    func testLateTextFromOldSessionDoesNotCorruptNewSession() async throws {
+        let streaming = ParakeetStreamingSessions()
+        let session1 = try await streaming.session(for: .microphone) {
+            StreamingEouAsrManager(chunkSize: .ms160)
+        }
+        await session1.setFinalizedText("utterance 1")
+        let best1 = await streaming.best(source: .microphone)
+        XCTAssertEqual(best1, "utterance 1")
+
+        // Detach session 1 and start session 2
+        let detached = await streaming.detach(.microphone)
+        await detached?.teardown()
+        await streaming.reset(source: .microphone)
+
+        let session2 = try await streaming.session(for: .microphone) {
+            StreamingEouAsrManager(chunkSize: .ms160)
+        }
+        XCTAssertFalse(session1.id == session2.id)
+
+        // Old session 1 tries to write finalized text or late partial
+        await session1.setFinalizedText("stale late text from session 1")
+
+        // Active session 2 must still report empty/nil, not session 1's text
+        let best2 = await streaming.best(source: .microphone)
+        XCTAssertNil(best2, "Active session 2 must not be corrupted by late text from old session 1")
+    }
+
+    func testStreamingSessionsTextIsolation() async throws {
+        let streaming = ParakeetStreamingSessions()
+        let session = try await streaming.session(for: .microphone) {
+            StreamingEouAsrManager(chunkSize: .ms160)
+        }
+
+        await session.setFinalizedText("hello world")
+        var best = await streaming.best(source: .microphone)
         XCTAssertEqual(best, "hello world")
 
         let finalized = await streaming.finalized(source: .microphone)
         XCTAssertEqual(finalized, "hello world")
 
         await streaming.reset(source: .microphone)
-        best = await streaming.best(source: .microphone)
-        XCTAssertNil(best)
+        // Reset clears container's lastFinalizedText, session's text remains on session
+        best = await session.bestText
+        XCTAssertEqual(best, "hello world")
     }
 
     func testConcurrentStreamingStress() async throws {
@@ -80,17 +142,21 @@ final class ParakeetStreamingConcurrencyTests: XCTestCase {
         try await withThrowingTaskGroup(of: Void.self) { group in
             for i in 0..<200 {
                 group.addTask {
-                    switch i % 4 {
-                    case 0:
-                        try await wrapper.startStreamingSession(source: .microphone)
-                    case 1:
-                        try await wrapper.feedFragment(silenceChunk, source: .microphone) { _ in }
-                    case 2:
-                        _ = try await wrapper.finalizeStreamingText(source: .microphone)
-                    case 3:
-                        try await wrapper.stopStreamingSession(source: .microphone)
-                    default:
-                        break
+                    do {
+                        switch i % 4 {
+                        case 0:
+                            try await wrapper.startStreamingSession(source: .microphone)
+                        case 1:
+                            try await wrapper.feedFragment(silenceChunk, source: .microphone) { _ in }
+                        case 2:
+                            _ = try await wrapper.finalizeStreamingText(source: .microphone)
+                        case 3:
+                            try await wrapper.stopStreamingSession(source: .microphone)
+                        default:
+                            break
+                        }
+                    } catch is CancellationError {
+                        // Expected when start/feed/finalize races with concurrent stop
                     }
                 }
             }
