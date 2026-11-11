@@ -76,7 +76,7 @@ jobs:
         if [[ "$SIGNED" == "1" ]]; then
           SKIP_DMG_LAYOUT=1 ./build.sh
         else
-          AD_HOC_SIGNING=1 SKIP_DMG_LAYOUT=1 ./build.sh
+          VERSION_SUFFIX= AD_HOC_SIGNING=1 SKIP_DMG_LAYOUT=1 ./build.sh
         fi
 
     - name: Notarize DMG

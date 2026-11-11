@@ -15,6 +15,14 @@ RELEASE_DIR="release"
 AD_HOC_SIGNING="${AD_HOC_SIGNING:-0}"
 # SKIP_DMG_LAYOUT=1 skips the Finder scripting, which needs a GUI session (e.g. on CI).
 SKIP_DMG_LAYOUT="${SKIP_DMG_LAYOUT:-0}"
+# VERSION_SUFFIX marks non-release builds in CFBundleVersion (e.g. 1.1.0-dev.20261111);
+# ad-hoc builds get a dated dev suffix by default.
+if [[ "$AD_HOC_SIGNING" == "1" ]]; then
+  VERSION_SUFFIX="${VERSION_SUFFIX-dev.$(date +%Y%m%d)}"
+else
+  VERSION_SUFFIX="${VERSION_SUFFIX-}"
+fi
+BUILD_VERSION="${VERSION}${VERSION_SUFFIX:+-$VERSION_SUFFIX}"
 
 if [[ "$AD_HOC_SIGNING" == "1" ]]; then
   SIGNING_IDENTITY="-"
@@ -92,7 +100,7 @@ cat > "$BUNDLE_PATH/Contents/Info.plist" << EOF
     <key>CFBundleName</key>
     <string>${APP_NAME}</string>
     <key>CFBundleVersion</key>
-    <string>${VERSION}</string>
+    <string>${BUILD_VERSION}</string>
     <key>CFBundleShortVersionString</key>
     <string>${VERSION}</string>
     <key>CFBundlePackageType</key>

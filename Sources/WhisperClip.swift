@@ -105,7 +105,12 @@ struct WhisperClip: App {
         .commands {
             CommandGroup(replacing: .appInfo) {
                 Button("About \(WhisperClipAppName)") {
-                    let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0"
+                    var version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0"
+                    // Non-release builds carry a suffix in CFBundleVersion, e.g. 1.1.0-dev.20261111
+                    if let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String,
+                       build.hasPrefix(version + "-") {
+                        version += " (\(build.dropFirst(version.count + 1)))"
+                    }
                     let alert = NSAlert()
                     alert.messageText = "\(WhisperClipAppName) \(version)"
                     alert.informativeText = "© 2026 \(WhisperClipCompanyName)"
