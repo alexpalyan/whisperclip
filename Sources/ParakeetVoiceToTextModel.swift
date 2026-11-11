@@ -41,6 +41,13 @@ actor ParakeetStreamingSession {
         state == .active
     }
 
+    var isFinalized: Bool {
+        switch state {
+        case .finalized: return true
+        default: return false
+        }
+    }
+
     func setupCallbacks(model: ParakeetVoiceToTextModel?) async {
         guard !didSetupCallbacks else { return }
         didSetupCallbacks = true
@@ -153,14 +160,11 @@ actor ParakeetStreamingSession {
             inFlightOperation = Task { _ = await task.result }
             do {
                 let transcript = try await task.value
+                self.finalizedText = transcript
                 if state == .finishing {
-                    if !transcript.isEmpty {
-                        self.finalizedText = transcript
-                        self.latestText = transcript
-                    }
-                    self.state = .finalized(self.finalizedText ?? self.latestText)
+                    self.state = .finalized(transcript)
                 }
-                return self.finalizedText ?? self.latestText
+                return transcript
             } catch {
                 if state == .finishing {
                     self.state = .tornDown
@@ -193,12 +197,12 @@ actor ParakeetStreamingSession {
     }
 }
 
-/// Actor managing the collection of per-source streaming sessions.
+/// Actor managing per-source streaming sessions.
 actor ParakeetStreamingSessions {
     private var sessions: [AudioSource: ParakeetStreamingSession] = [:]
+    private var retiringSessions: [AudioSource: [ParakeetStreamingSession]] = [:]
     private var starting: [AudioSource: Task<ParakeetStreamingSession, Error>] = [:]
     private var startGenerations: [AudioSource: UUID] = [:]
-    private var lastFinalizedText: [AudioSource: String] = [:]
 
     var activeSessionCount: Int {
         sessions.count
@@ -220,19 +224,26 @@ actor ParakeetStreamingSessions {
         return nil
     }
 
-    /// Prepares for a new utterance session on the given source.
-    /// If an existing session is not active (finalized, finishing, or torn down),
-    /// it is removed and torn down, and any cached finalized text is cleared.
-    func prepareForNewSession(source: AudioSource) async {
-        if let existing = sessions[source] {
-            if await !existing.isActive {
-                sessions.removeValue(forKey: source)
-                lastFinalizedText[source] = nil
+    /// Starts a fresh streaming session for the source, retiring any existing session.
+    func startNewSession(
+        for source: AudioSource,
+        model: ParakeetVoiceToTextModel? = nil,
+        onSessionCreated: (@Sendable (ParakeetStreamingSession) -> Void)? = nil,
+        loader: @escaping @Sendable () async throws -> StreamingEouAsrManager
+    ) async throws -> ParakeetStreamingSession {
+        if let existing = sessions.removeValue(forKey: source) {
+            if await existing.isFinalized {
                 Task { await existing.teardown() }
+            } else {
+                retiringSessions[source, default: []].append(existing)
             }
-        } else {
-            lastFinalizedText[source] = nil
         }
+        if let inFlight = starting.removeValue(forKey: source) {
+            inFlight.cancel()
+            startGenerations.removeValue(forKey: source)
+        }
+
+        return try await self.session(for: source, model: model, onSessionCreated: onSessionCreated, loader: loader)
     }
 
     func session(
@@ -245,11 +256,10 @@ actor ParakeetStreamingSessions {
             if await existing.isActive {
                 return existing
             }
-            // Existing session is not active (.finalized, .finishing, or .tornDown).
-            // Detach and tear it down, and clear lastFinalizedText, so a fresh active session is created.
-            sessions.removeValue(forKey: source)
-            lastFinalizedText[source] = nil
-            Task { await existing.teardown() }
+            if sessions[source] === existing {
+                sessions.removeValue(forKey: source)
+                Task { await existing.teardown() }
+            }
         }
         if let inFlight = starting[source] {
             return try await inFlight.value
@@ -297,7 +307,6 @@ actor ParakeetStreamingSessions {
         onSessionCreated?(session)
         await session.setupCallbacks(model: model)
         sessions[source] = session
-        lastFinalizedText[source] = nil
         starting[source] = nil
         return session
     }
@@ -309,6 +318,20 @@ actor ParakeetStreamingSessions {
         }
     }
 
+    /// Pops the oldest retired session for the given source that was superseded before being finalized.
+    func popRetiringSession(for source: AudioSource) -> ParakeetStreamingSession? {
+        guard var list = retiringSessions[source], !list.isEmpty else {
+            return nil
+        }
+        let session = list.removeFirst()
+        if list.isEmpty {
+            retiringSessions.removeValue(forKey: source)
+        } else {
+            retiringSessions[source] = list
+        }
+        return session
+    }
+
     func detach(_ source: AudioSource) -> ParakeetStreamingSession? {
         startGenerations.removeValue(forKey: source)
         let inFlight = starting.removeValue(forKey: source)
@@ -316,29 +339,34 @@ actor ParakeetStreamingSessions {
         return sessions.removeValue(forKey: source)
     }
 
+    func detachAll(_ source: AudioSource) -> (active: ParakeetStreamingSession?, retiring: [ParakeetStreamingSession]) {
+        startGenerations.removeValue(forKey: source)
+        let inFlight = starting.removeValue(forKey: source)
+        inFlight?.cancel()
+        let active = sessions.removeValue(forKey: source)
+        let retiring = retiringSessions.removeValue(forKey: source) ?? []
+        return (active, retiring)
+    }
+
     func best(source: AudioSource) async -> String? {
         if let session = sessions[source] {
             return await session.bestText
         }
-        return lastFinalizedText[source]
+        if let lastRetiring = retiringSessions[source]?.last {
+            return await lastRetiring.bestText
+        }
+        return nil
     }
 
     func finalized(source: AudioSource) async -> String? {
         if let session = sessions[source] {
             return await session.currentFinalizedText
         }
-        return lastFinalizedText[source]
-    }
-
-    func setFinalized(_ text: String, for source: AudioSource) async {
-        lastFinalizedText[source] = text
-        if let session = sessions[source] {
-            await session.setFinalizedText(text)
-        }
+        return nil
     }
 
     func reset(source: AudioSource) {
-        lastFinalizedText[source] = nil
+        retiringSessions.removeValue(forKey: source)
     }
 }
 
@@ -470,8 +498,13 @@ final class ParakeetVoiceToTextModel: VoiceToTextProtocol, @unchecked Sendable {
     }
 
     func startStreamingSession(source: AudioSource) async throws {
-        await streaming.prepareForNewSession(source: source)
-        _ = try await getOrStartSession(for: source)
+        _ = try await streaming.startNewSession(for: source, model: self) { [weak self] in
+            guard let self else {
+                throw NSError(domain: "Transcriber", code: -1,
+                              userInfo: [NSLocalizedDescriptionKey: "Parakeet model deallocated"])
+            }
+            return try await self.createStreamingManager()
+        }
     }
 
     private func getOrStartSession(for source: AudioSource) async throws -> ParakeetStreamingSession {
@@ -510,23 +543,30 @@ final class ParakeetVoiceToTextModel: VoiceToTextProtocol, @unchecked Sendable {
     }
 
     func finalizeStreamingText(source: AudioSource) async throws -> String? {
-        if let session = await streaming.session(for: source) {
-            let transcript: String
-            do {
-                transcript = try await session.finish()
-            } catch is CancellationError {
-                return await bestStreamingText(source: source)
-            }
-
-            if !transcript.isEmpty {
-                await streaming.setFinalized(transcript, for: source)
+        // If a previous session was retired because a new session started before it finalized,
+        // pop and finalize that retiring session!
+        if let retiring = await streaming.popRetiringSession(for: source) {
+            let transcript = try? await retiring.finish()
+            await retiring.teardown()
+            if let transcript, !transcript.isEmpty {
                 return transcript
             }
+            return await retiring.bestText
+        }
+
+        guard let session = await streaming.session(for: source) else {
             return await bestStreamingText(source: source)
         }
 
-        if let finalized = await streaming.finalized(source: source) {
-            return finalized
+        let transcript: String
+        do {
+            transcript = try await session.finish()
+        } catch is CancellationError {
+            return await bestStreamingText(source: source)
+        }
+
+        if !transcript.isEmpty {
+            return transcript
         }
 
         return await bestStreamingText(source: source)
@@ -542,7 +582,6 @@ final class ParakeetVoiceToTextModel: VoiceToTextProtocol, @unchecked Sendable {
         let offlineTranscript = try await transcribeSamplesOffline(samples)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if !offlineTranscript.isEmpty {
-            await streaming.setFinalized(offlineTranscript, for: source)
             return offlineTranscript
         }
 
@@ -550,8 +589,11 @@ final class ParakeetVoiceToTextModel: VoiceToTextProtocol, @unchecked Sendable {
     }
 
     func stopStreamingSession(source: AudioSource) async throws {
-        guard let detached = await streaming.detach(source) else { return }
-        await detached.teardown()
+        let (active, retiring) = await streaming.detachAll(source)
+        await active?.teardown()
+        for session in retiring {
+            await session.teardown()
+        }
         await streaming.reset(source: source)
     }
 
