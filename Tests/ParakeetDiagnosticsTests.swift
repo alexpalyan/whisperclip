@@ -95,18 +95,19 @@ final class ParakeetDiagnosticsTests: XCTestCase {
     private func wrapperStreamingTranscript(for url: URL) async throws -> String {
         let samples = try resampledSamples(for: url)
         let wrapper = ParakeetVoiceToTextModel.shared
-        try await wrapper.startStreamingSession(source: .microphone)
+        let utteranceID = UUID()
+        try await wrapper.startStreamingSession(source: .microphone, utteranceID: utteranceID)
         defer {
             Task {
-                try? await wrapper.stopStreamingSession(source: .microphone)
+                try? await wrapper.stopStreamingSession(utteranceID: utteranceID)
             }
         }
 
         for chunk in chunked(samples: samples, chunkSize: liveLikeChunkSize) {
-            try await wrapper.feedFragment(chunk, source: .microphone) { _ in }
+            try await wrapper.feedFragment(chunk, source: .microphone, utteranceID: utteranceID) { _ in }
         }
 
-        let transcript = try await wrapper.finalizeStreamingText(source: .microphone) ?? ""
+        let transcript = try await wrapper.finalizeStreamingText(source: .microphone, utteranceID: utteranceID) ?? ""
         return transcript.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 

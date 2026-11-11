@@ -33,6 +33,7 @@ class VoiceToTextModel: VoiceToTextProtocol {
     static let shared = VoiceToTextModel()
     private var pipe: WhisperKit?
     private var loadingTask: Task<Void, Error>?
+    private var activeUtterances: [AudioSource: UUID] = [:]
     private var slidingBuffers: [AudioSource: [Float]] = [:]
     private var lastTranscriptions: [AudioSource: String] = [:]
     private var committedPrefixes: [AudioSource: String] = [:]
@@ -238,8 +239,9 @@ class VoiceToTextModel: VoiceToTextProtocol {
         return transcription
     }
 
-    func startStreamingSession(source: AudioSource) async throws {
+    func startStreamingSession(source: AudioSource, utteranceID: UUID) async throws {
         try await load()
+        activeUtterances[source] = utteranceID
         // Always reset source-local streaming state when a new utterance starts.
         // Otherwise a fast next speech-start can inherit the previous utterance's
         // sliding buffer and committed prefix before the old finalize task stops it.
@@ -252,6 +254,7 @@ class VoiceToTextModel: VoiceToTextProtocol {
     func feedFragment(
         _ samples: [Float],
         source: AudioSource,
+        utteranceID: UUID,
         onToken: @escaping @MainActor @Sendable (String) -> Void
     ) async throws {
         guard !samples.isEmpty else { return }
@@ -314,14 +317,21 @@ class VoiceToTextModel: VoiceToTextProtocol {
         onToken(nextPreviewText)
     }
 
-    func stopStreamingSession(source: AudioSource) async throws {
+    func stopStreamingSession(utteranceID: UUID) async throws {
+        for (source, id) in activeUtterances where id == utteranceID {
+            try await stopStreamingSessions(source: source)
+        }
+    }
+
+    func stopStreamingSessions(source: AudioSource) async throws {
+        activeUtterances[source] = nil
         slidingBuffers[source] = nil
         lastTranscriptions[source] = nil
         committedPrefixes[source] = nil
         previewTexts[source] = nil
     }
 
-    func bestStreamingText(source: AudioSource) async -> String? {
+    func bestStreamingText(source: AudioSource, utteranceID: UUID) async -> String? {
         let currentText = sanitizeWhisperKitText(lastTranscriptions[source] ?? "")
         let previewText = sanitizeWhisperKitText(previewTexts[source] ?? "")
         let committedText = sanitizeWhisperKitText(committedPrefixes[source] ?? "")
@@ -338,11 +348,11 @@ class VoiceToTextModel: VoiceToTextProtocol {
         return nil
     }
 
-    func finalizeStreamingText(source: AudioSource) async throws -> String? {
+    func finalizeStreamingText(source: AudioSource, utteranceID: UUID) async throws -> String? {
         try await load()
-        guard let pipe else { return await bestStreamingText(source: source) }
+        guard let pipe else { return await bestStreamingText(source: source, utteranceID: utteranceID) }
         guard let buffer = slidingBuffers[source], !buffer.isEmpty else {
-            return await bestStreamingText(source: source)
+            return await bestStreamingText(source: source, utteranceID: utteranceID)
         }
 
         let language = SettingsStore.shared.language
@@ -367,13 +377,13 @@ class VoiceToTextModel: VoiceToTextProtocol {
             return finalizedText
         }
 
-        return await bestStreamingText(source: source)
+        return await bestStreamingText(source: source, utteranceID: utteranceID)
     }
 
-    func finalizeStreamingText(samples: [Float], source: AudioSource) async throws -> String? {
-        guard !samples.isEmpty else { return await bestStreamingText(source: source) }
+    func finalizeStreamingText(samples: [Float], source: AudioSource, utteranceID: UUID) async throws -> String? {
+        guard !samples.isEmpty else { return await bestStreamingText(source: source, utteranceID: utteranceID) }
         try await load()
-        guard let pipe else { return await bestStreamingText(source: source) }
+        guard let pipe else { return await bestStreamingText(source: source, utteranceID: utteranceID) }
 
         let language = SettingsStore.shared.language
         let languageCode = language == "auto" ? nil : language
@@ -394,7 +404,7 @@ class VoiceToTextModel: VoiceToTextProtocol {
             return finalizedText
         }
 
-        return await bestStreamingText(source: source)
+        return await bestStreamingText(source: source, utteranceID: utteranceID)
     }
 }
 

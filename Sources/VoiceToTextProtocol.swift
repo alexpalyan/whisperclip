@@ -46,21 +46,26 @@ protocol VoiceToTextProtocol {
         onToken: @escaping @MainActor @Sendable (String) -> Void
     ) async throws -> TimedTranscription
 
-    func startStreamingSession(source: AudioSource) async throws
+    func startStreamingSession(source: AudioSource, utteranceID: UUID) async throws
 
     func feedFragment(
         _ samples: [Float],
         source: AudioSource,
+        utteranceID: UUID,
         onToken: @escaping @MainActor @Sendable (String) -> Void
     ) async throws
 
-    func stopStreamingSession(source: AudioSource) async throws
+    /// Terminally stops one utterance's streaming session.
+    func stopStreamingSession(utteranceID: UUID) async throws
 
-    func bestStreamingText(source: AudioSource) async -> String?
+    /// Stops every streaming session on a source (meeting stop).
+    func stopStreamingSessions(source: AudioSource) async throws
 
-    func finalizeStreamingText(source: AudioSource) async throws -> String?
+    func bestStreamingText(source: AudioSource, utteranceID: UUID) async -> String?
 
-    func finalizeStreamingText(samples: [Float], source: AudioSource) async throws -> String?
+    func finalizeStreamingText(source: AudioSource, utteranceID: UUID) async throws -> String?
+
+    func finalizeStreamingText(samples: [Float], source: AudioSource, utteranceID: UUID) async throws -> String?
 }
 
 extension VoiceToTextProtocol {
@@ -90,11 +95,12 @@ extension VoiceToTextProtocol {
         return TimedTranscription(text: text, words: nil)
     }
 
-    func startStreamingSession(source: AudioSource) async throws { }
+    func startStreamingSession(source: AudioSource, utteranceID: UUID) async throws { }
 
     func feedFragment(
         _ samples: [Float],
         source: AudioSource,
+        utteranceID: UUID,
         onToken: @escaping @MainActor @Sendable (String) -> Void
     ) async throws {
         guard !samples.isEmpty else { return }
@@ -105,15 +111,17 @@ extension VoiceToTextProtocol {
         )
     }
 
-    func stopStreamingSession(source: AudioSource) async throws { }
+    func stopStreamingSession(utteranceID: UUID) async throws { }
 
-    func bestStreamingText(source: AudioSource) async -> String? { nil }
+    func stopStreamingSessions(source: AudioSource) async throws { }
 
-    func finalizeStreamingText(source: AudioSource) async throws -> String? {
-        await bestStreamingText(source: source)
+    func bestStreamingText(source: AudioSource, utteranceID: UUID) async -> String? { nil }
+
+    func finalizeStreamingText(source: AudioSource, utteranceID: UUID) async throws -> String? {
+        await bestStreamingText(source: source, utteranceID: utteranceID)
     }
 
-    func finalizeStreamingText(samples: [Float], source: AudioSource) async throws -> String? {
-        try await finalizeStreamingText(source: source)
+    func finalizeStreamingText(samples: [Float], source: AudioSource, utteranceID: UUID) async throws -> String? {
+        try await finalizeStreamingText(source: source, utteranceID: utteranceID)
     }
 }

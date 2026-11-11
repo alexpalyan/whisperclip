@@ -2,7 +2,7 @@ import Foundation
 @preconcurrency import AVFoundation
 import FluidAudio
 
-/// Manages a single active streaming ASR session for an AudioSource.
+/// Manages one streaming ASR session for a single utterance.
 ///
 /// Encapsulates `StreamingEouAsrManager` and serializes `process`, `finish`,
 /// and `teardown` calls via an internal FIFO task chain (`inFlightOperation`).
@@ -39,13 +39,6 @@ actor ParakeetStreamingSession {
 
     var isActive: Bool {
         state == .active
-    }
-
-    var isFinalized: Bool {
-        switch state {
-        case .finalized: return true
-        default: return false
-        }
     }
 
     func setupCallbacks(model: ParakeetVoiceToTextModel?) async {
@@ -124,13 +117,6 @@ actor ParakeetStreamingSession {
         return latest.isEmpty ? nil : latest
     }
 
-    var currentFinalizedText: String? {
-        if let finalized = finalizedText?.trimmingCharacters(in: .whitespacesAndNewlines), !finalized.isEmpty {
-            return finalized
-        }
-        return nil
-    }
-
     func setFinalizedText(_ text: String) {
         finalizedText = text
         latestText = text
@@ -197,176 +183,116 @@ actor ParakeetStreamingSession {
     }
 }
 
-/// Actor managing per-source streaming sessions.
+/// Actor managing streaming sessions, keyed by utterance ID.
+///
+/// A session belongs to exactly one utterance, so late work for utterance A
+/// (queued fragments, finalize, stop) can never touch utterance B, even when
+/// both are on the same audio source. Stopping an utterance is terminal.
 actor ParakeetStreamingSessions {
-    private var sessions: [AudioSource: ParakeetStreamingSession] = [:]
-    private var retiringSessions: [AudioSource: [ParakeetStreamingSession]] = [:]
-    private var starting: [AudioSource: Task<ParakeetStreamingSession, Error>] = [:]
-    private var startGenerations: [AudioSource: UUID] = [:]
-
-    var activeSessionCount: Int {
-        sessions.count
+    private struct Starting {
+        let source: AudioSource
+        let task: Task<ParakeetStreamingSession, Error>
     }
 
-    func sessionCount(for source: AudioSource) -> Int {
-        sessions[source] != nil ? 1 : 0
-    }
+    private var sessions: [UUID: ParakeetStreamingSession] = [:]
+    private var starting: [UUID: Starting] = [:]
+    private var stopped: Set<UUID> = []
 
-    /// Returns the active session for the given source, or awaits an in-flight starting session.
-    /// Does not start a new session if none is active or starting.
-    func session(for source: AudioSource) async -> ParakeetStreamingSession? {
-        if let existing = sessions[source] {
-            return existing
+    /// Returns the session for the utterance, or awaits an in-flight start.
+    /// Does not start a new session.
+    func existing(utteranceID: UUID) async -> ParakeetStreamingSession? {
+        if let session = sessions[utteranceID] {
+            return session
         }
-        if let inFlight = starting[source] {
-            return try? await inFlight.value
+        if let inFlight = starting[utteranceID] {
+            return try? await inFlight.task.value
         }
         return nil
     }
 
-    /// Starts a fresh streaming session for the source, retiring any existing session.
-    func startNewSession(
-        for source: AudioSource,
-        model: ParakeetVoiceToTextModel? = nil,
-        onSessionCreated: (@Sendable (ParakeetStreamingSession) -> Void)? = nil,
-        loader: @escaping @Sendable () async throws -> StreamingEouAsrManager
-    ) async throws -> ParakeetStreamingSession {
-        if let existing = sessions.removeValue(forKey: source) {
-            if await existing.isFinalized {
-                Task { await existing.teardown() }
-            } else {
-                retiringSessions[source, default: []].append(existing)
-            }
-        }
-        if let inFlight = starting.removeValue(forKey: source) {
-            inFlight.cancel()
-            startGenerations.removeValue(forKey: source)
-        }
-
-        return try await self.session(for: source, model: model, onSessionCreated: onSessionCreated, loader: loader)
-    }
-
+    /// Returns the session for the utterance, starting it (single-flight) if needed.
+    /// Throws `CancellationError` if the utterance was already stopped.
     func session(
-        for source: AudioSource,
+        for utteranceID: UUID,
+        source: AudioSource,
         model: ParakeetVoiceToTextModel? = nil,
         onSessionCreated: (@Sendable (ParakeetStreamingSession) -> Void)? = nil,
         loader: @escaping @Sendable () async throws -> StreamingEouAsrManager
     ) async throws -> ParakeetStreamingSession {
-        if let existing = sessions[source] {
-            if await existing.isActive {
-                return existing
-            }
-            if sessions[source] === existing {
-                sessions.removeValue(forKey: source)
-                Task { await existing.teardown() }
-            }
+        guard !stopped.contains(utteranceID) else { throw CancellationError() }
+        if let existing = sessions[utteranceID] {
+            return existing
         }
-        if let inFlight = starting[source] {
-            return try await inFlight.value
+        if let inFlight = starting[utteranceID] {
+            return try await inFlight.task.value
         }
-
-        let generation = UUID()
-        startGenerations[source] = generation
 
         let task = Task { [self] () -> ParakeetStreamingSession in
             do {
                 let manager = try await loader()
                 return try await self.storeSession(
+                    utteranceID: utteranceID,
                     source: source,
                     manager: manager,
-                    generation: generation,
                     model: model,
                     onSessionCreated: onSessionCreated
                 )
             } catch {
-                self.cleanupFailedStart(source: source, generation: generation)
+                self.starting.removeValue(forKey: utteranceID)
                 throw error
             }
         }
-        starting[source] = task
-
+        starting[utteranceID] = Starting(source: source, task: task)
         return try await task.value
     }
 
     private func storeSession(
+        utteranceID: UUID,
         source: AudioSource,
         manager: StreamingEouAsrManager,
-        generation: UUID,
         model: ParakeetVoiceToTextModel?,
         onSessionCreated: (@Sendable (ParakeetStreamingSession) -> Void)?
     ) async throws -> ParakeetStreamingSession {
-        guard startGenerations[source] == generation else {
-            // Detach was called while loader was running.
-            // Tear down the newly loaded session and throw CancellationError to avoid an orphan session.
-            let orphan = ParakeetStreamingSession(source: source, manager: manager)
-            onSessionCreated?(orphan)
-            Task { await orphan.teardown() }
-            throw CancellationError()
-        }
         let session = ParakeetStreamingSession(source: source, manager: manager)
         onSessionCreated?(session)
+        guard !stopped.contains(utteranceID) else {
+            // Stopped while the loader was running: do not leave an orphan session.
+            Task { await session.teardown() }
+            throw CancellationError()
+        }
         await session.setupCallbacks(model: model)
-        sessions[source] = session
-        starting[source] = nil
+        guard !stopped.contains(utteranceID) else {
+            Task { await session.teardown() }
+            throw CancellationError()
+        }
+        sessions[utteranceID] = session
+        starting.removeValue(forKey: utteranceID)
         return session
     }
 
-    private func cleanupFailedStart(source: AudioSource, generation: UUID) {
-        if startGenerations[source] == generation {
-            starting.removeValue(forKey: source)
-            startGenerations.removeValue(forKey: source)
+    /// Terminally stops one utterance. Returns its session (if any) for teardown.
+    func stop(utteranceID: UUID) -> ParakeetStreamingSession? {
+        stopped.insert(utteranceID)
+        starting.removeValue(forKey: utteranceID)?.task.cancel()
+        return sessions.removeValue(forKey: utteranceID)
+    }
+
+    /// Terminally stops every utterance on a source (meeting stop).
+    func stopAll(source: AudioSource) -> [ParakeetStreamingSession] {
+        let startingIDs = starting.filter { $0.value.source == source }.map(\.key)
+        let sessionIDs = sessions.filter { $0.value.source == source }.map(\.key)
+        for id in startingIDs {
+            stopped.insert(id)
+            starting.removeValue(forKey: id)?.task.cancel()
+        }
+        return sessionIDs.compactMap { id in
+            stopped.insert(id)
+            return sessions.removeValue(forKey: id)
         }
     }
 
-    /// Pops the oldest retired session for the given source that was superseded before being finalized.
-    func popRetiringSession(for source: AudioSource) -> ParakeetStreamingSession? {
-        guard var list = retiringSessions[source], !list.isEmpty else {
-            return nil
-        }
-        let session = list.removeFirst()
-        if list.isEmpty {
-            retiringSessions.removeValue(forKey: source)
-        } else {
-            retiringSessions[source] = list
-        }
-        return session
-    }
-
-    func detach(_ source: AudioSource) -> ParakeetStreamingSession? {
-        startGenerations.removeValue(forKey: source)
-        let inFlight = starting.removeValue(forKey: source)
-        inFlight?.cancel()
-        return sessions.removeValue(forKey: source)
-    }
-
-    func detachAll(_ source: AudioSource) -> (active: ParakeetStreamingSession?, retiring: [ParakeetStreamingSession]) {
-        startGenerations.removeValue(forKey: source)
-        let inFlight = starting.removeValue(forKey: source)
-        inFlight?.cancel()
-        let active = sessions.removeValue(forKey: source)
-        let retiring = retiringSessions.removeValue(forKey: source) ?? []
-        return (active, retiring)
-    }
-
-    func best(source: AudioSource) async -> String? {
-        if let session = sessions[source] {
-            return await session.bestText
-        }
-        if let lastRetiring = retiringSessions[source]?.last {
-            return await lastRetiring.bestText
-        }
-        return nil
-    }
-
-    func finalized(source: AudioSource) async -> String? {
-        if let session = sessions[source] {
-            return await session.currentFinalizedText
-        }
-        return nil
-    }
-
-    func reset(source: AudioSource) {
-        retiringSessions.removeValue(forKey: source)
+    func best(utteranceID: UUID) async -> String? {
+        await sessions[utteranceID]?.bestText
     }
 }
 
@@ -497,18 +423,12 @@ final class ParakeetVoiceToTextModel: VoiceToTextProtocol, @unchecked Sendable {
         return TimedTranscription(text: transcription, words: Self.mapWordTimings(result.tokenTimings))
     }
 
-    func startStreamingSession(source: AudioSource) async throws {
-        _ = try await streaming.startNewSession(for: source, model: self) { [weak self] in
-            guard let self else {
-                throw NSError(domain: "Transcriber", code: -1,
-                              userInfo: [NSLocalizedDescriptionKey: "Parakeet model deallocated"])
-            }
-            return try await self.createStreamingManager()
-        }
+    func startStreamingSession(source: AudioSource, utteranceID: UUID) async throws {
+        _ = try await getOrStartSession(source: source, utteranceID: utteranceID)
     }
 
-    private func getOrStartSession(for source: AudioSource) async throws -> ParakeetStreamingSession {
-        try await streaming.session(for: source, model: self) { [weak self] in
+    private func getOrStartSession(source: AudioSource, utteranceID: UUID) async throws -> ParakeetStreamingSession {
+        try await streaming.session(for: utteranceID, source: source, model: self) { [weak self] in
             guard let self else {
                 throw NSError(domain: "Transcriber", code: -1,
                               userInfo: [NSLocalizedDescriptionKey: "Parakeet model deallocated"])
@@ -526,54 +446,44 @@ final class ParakeetVoiceToTextModel: VoiceToTextProtocol, @unchecked Sendable {
     func feedFragment(
         _ samples: [Float],
         source: AudioSource,
+        utteranceID: UUID,
         onToken: @escaping @MainActor @Sendable (String) -> Void
     ) async throws {
         guard !samples.isEmpty else { return }
         do {
-            let session = try await getOrStartSession(for: source)
+            let session = try await getOrStartSession(source: source, utteranceID: utteranceID)
             await session.setTokenCallback(onToken)
             try await session.process(samples: samples)
         } catch is CancellationError {
-            // Session was stopped or start cancelled while fragment was being processed
+            // Utterance was stopped or finalized while the fragment was being processed
         }
     }
 
-    func bestStreamingText(source: AudioSource) async -> String? {
-        await streaming.best(source: source)
+    func bestStreamingText(source: AudioSource, utteranceID: UUID) async -> String? {
+        await streaming.best(utteranceID: utteranceID)
     }
 
-    func finalizeStreamingText(source: AudioSource) async throws -> String? {
-        // If a previous session was retired because a new session started before it finalized,
-        // pop and finalize that retiring session!
-        if let retiring = await streaming.popRetiringSession(for: source) {
-            let transcript = try? await retiring.finish()
-            await retiring.teardown()
-            if let transcript, !transcript.isEmpty {
-                return transcript
-            }
-            return await retiring.bestText
-        }
-
-        guard let session = await streaming.session(for: source) else {
-            return await bestStreamingText(source: source)
+    func finalizeStreamingText(source: AudioSource, utteranceID: UUID) async throws -> String? {
+        guard let session = await streaming.existing(utteranceID: utteranceID) else {
+            return nil
         }
 
         let transcript: String
         do {
             transcript = try await session.finish()
         } catch is CancellationError {
-            return await bestStreamingText(source: source)
+            return await bestStreamingText(source: source, utteranceID: utteranceID)
         }
 
         if !transcript.isEmpty {
             return transcript
         }
 
-        return await bestStreamingText(source: source)
+        return await bestStreamingText(source: source, utteranceID: utteranceID)
     }
 
-    func finalizeStreamingText(samples: [Float], source: AudioSource) async throws -> String? {
-        let streamingTranscript = try await finalizeStreamingText(source: source)?
+    func finalizeStreamingText(samples: [Float], source: AudioSource, utteranceID: UUID) async throws -> String? {
+        let streamingTranscript = try await finalizeStreamingText(source: source, utteranceID: utteranceID)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if !streamingTranscript.isEmpty {
             return streamingTranscript
@@ -588,13 +498,14 @@ final class ParakeetVoiceToTextModel: VoiceToTextProtocol, @unchecked Sendable {
         return nil
     }
 
-    func stopStreamingSession(source: AudioSource) async throws {
-        let (active, retiring) = await streaming.detachAll(source)
-        await active?.teardown()
-        for session in retiring {
+    func stopStreamingSession(utteranceID: UUID) async throws {
+        await streaming.stop(utteranceID: utteranceID)?.teardown()
+    }
+
+    func stopStreamingSessions(source: AudioSource) async throws {
+        for session in await streaming.stopAll(source: source) {
             await session.teardown()
         }
-        await streaming.reset(source: source)
     }
 
     private func streamingModelsDirectory() -> URL {

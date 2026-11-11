@@ -77,7 +77,6 @@ class MeetingRecorder: NSObject, ObservableObject {
     private var micChunkEventsBySegment: [UUID: [MicChunkEvent]] = [:]
     private var micLastPreviewSampleCountBySegment: [UUID: Int] = [:]
     private var latestMicFragmentSequence = 0
-    private var micSessionGeneration = 0
     
     // Transcription queue to prevent concurrent CoreML predictions
     private let transcriptionQueue = TranscriptionQueue()
@@ -201,7 +200,6 @@ class MeetingRecorder: NSObject, ObservableObject {
         micPreRollBuffer = []
         micPreRollStartTime = 0
         latestMicFragmentSequence = 0
-        micSessionGeneration = 0
         micFinalizeTasks.values.forEach { $0.cancel() }
         micFinalizeTasks = [:]
         micLateCleanupTasks.values.forEach { $0.cancel() }
@@ -446,8 +444,8 @@ class MeetingRecorder: NSObject, ObservableObject {
         await transcriptionQueue.drain()
 
         if let voiceToText {
-            try? await voiceToText.stopStreamingSession(source: .microphone)
-            try? await voiceToText.stopStreamingSession(source: .system)
+            try? await voiceToText.stopStreamingSessions(source: .microphone)
+            try? await voiceToText.stopStreamingSessions(source: .system)
         }
         
         // Step 5: Process final mic chunk directly
@@ -716,9 +714,9 @@ class MeetingRecorder: NSObject, ObservableObject {
             startTime: startTime,
             processor: { src, samp, _ in
                 let targetSegmentID = segmentID
-                guard let voiceToText = self.voiceToText else { return }
+                guard let voiceToText = self.voiceToText, let utteranceID = segmentID else { return }
                 do {
-                    try await voiceToText.feedFragment(samp, source: src) { partialText in
+                    try await voiceToText.feedFragment(samp, source: src, utteranceID: utteranceID) { partialText in
                         Logger.log(
                             "mic fragment: partial segment=\(targetSegmentID?.uuidString ?? "nil") chars=\(partialText.count)",
                             log: Logger.general
@@ -744,7 +742,7 @@ class MeetingRecorder: NSObject, ObservableObject {
                     }
 
                     if let id = targetSegmentID,
-                       let bestStreamingText = await voiceToText.bestStreamingText(source: src) {
+                       let bestStreamingText = await voiceToText.bestStreamingText(source: src, utteranceID: id) {
                         let currentBest = self.micBestStreamingTextBySegment[id] ?? ""
                         let preferredBest = self.preferredFinalStreamingText(
                             currentText: currentBest,
@@ -1041,27 +1039,24 @@ class MeetingRecorder: NSObject, ObservableObject {
             let segment = createPendingSegment(speaker: .me, startTime: now)
             pendingMicSegmentId = segment.id
             beginMicUtterancePreRollIfNeeded(segmentID: segment.id)
-            micSessionGeneration += 1
-            let sessionGeneration = micSessionGeneration
+            let utteranceID = segment.id
             Task { [weak self] in
                 guard let self = self, let voiceToText = self.voiceToText else { return }
-                guard self.micSessionGeneration == sessionGeneration else { return }
-                try? await voiceToText.startStreamingSession(source: .microphone)
+                try? await voiceToText.startStreamingSession(source: .microphone, utteranceID: utteranceID)
             }
             Logger.log(
-                "VAD mic: created pending segment \(segment.id) at \(String(format: "%.2f", now))s generation=\(sessionGeneration)",
+                "VAD mic: created pending segment \(segment.id) at \(String(format: "%.2f", now))s",
                 log: Logger.general
             )
         case .endSpeech:
             let endingSegmentID = pendingMicSegmentId
-            let endingSessionGeneration = micSessionGeneration
             let targetSequenceBeforeFlush = latestMicFragmentSequence
             pendingMicSegmentId = nil
 
             guard let endingSegmentID else { return }
 
             Logger.log(
-                "VAD mic: speech ended segment=\(endingSegmentID.uuidString) generation=\(endingSessionGeneration) targetSequenceBeforeFlush=\(targetSequenceBeforeFlush)",
+                "VAD mic: speech ended segment=\(endingSegmentID.uuidString) targetSequenceBeforeFlush=\(targetSequenceBeforeFlush)",
                 log: Logger.general
             )
 
@@ -1102,7 +1097,8 @@ class MeetingRecorder: NSObject, ObservableObject {
                     do {
                         let finalizedStreamingText = try await voiceToText.finalizeStreamingText(
                             samples: finalUtteranceSamples,
-                            source: .microphone
+                            source: .microphone,
+                            utteranceID: endingSegmentID
                         )?.trimmingCharacters(in: .whitespacesAndNewlines)
                         if let finalizedStreamingText, !finalizedStreamingText.isEmpty {
                             let currentBest = self.micBestStreamingTextBySegment[endingSegmentID] ?? ""
@@ -1147,9 +1143,8 @@ class MeetingRecorder: NSObject, ObservableObject {
                         allowDeferredRemoval: true
                     )
                 }
-                if self.micSessionGeneration == endingSessionGeneration,
-                   let voiceToText = self.voiceToText {
-                    try? await voiceToText.stopStreamingSession(source: .microphone)
+                if let voiceToText = self.voiceToText {
+                    try? await voiceToText.stopStreamingSession(utteranceID: endingSegmentID)
                 }
                 await MainActor.run {
                     self.micFinalizeTasks[endingSegmentID] = nil

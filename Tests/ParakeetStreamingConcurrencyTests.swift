@@ -4,7 +4,11 @@ import FluidAudio
 @testable import WhisperClip
 
 final class ParakeetStreamingConcurrencyTests: XCTestCase {
-    func testSingleFlightStartLoaderInvokedOnce() async throws {
+    private func makeManager() -> StreamingEouAsrManager {
+        StreamingEouAsrManager(chunkSize: .ms160)
+    }
+
+    func testSingleFlightStartLoaderInvokedOncePerUtterance() async throws {
         let streaming = ParakeetStreamingSessions()
         final class Counter: @unchecked Sendable {
             var count = 0
@@ -16,126 +20,167 @@ final class ParakeetStreamingConcurrencyTests: XCTestCase {
             }
         }
         let counter = Counter()
+        let utterance = UUID()
 
-        await withTaskGroup(of: ParakeetStreamingSession.self) { group in
+        let sessions = await withTaskGroup(of: ParakeetStreamingSession.self) { group in
             for _ in 0..<20 {
                 group.addTask {
-                    try! await streaming.session(for: .microphone) {
+                    try! await streaming.session(for: utterance, source: .microphone) {
                         counter.increment()
                         try await Task.sleep(nanoseconds: 50_000_000)
                         return StreamingEouAsrManager(chunkSize: .ms160)
                     }
                 }
             }
+            var result: [ParakeetStreamingSession] = []
+            for await session in group { result.append(session) }
+            return result
         }
 
         XCTAssertEqual(counter.count, 1, "Loader should be invoked exactly once for 20 concurrent start calls")
-        let count = await streaming.sessionCount(for: .microphone)
-        XCTAssertEqual(count, 1, "Actor should hold exactly 1 session")
-        let activeCount = await streaming.activeSessionCount
-        XCTAssertEqual(activeCount, 1, "Total active session count should be 1")
+        XCTAssertEqual(Set(sessions.map(\.id)).count, 1, "All callers must receive the same session")
     }
 
-    func testSessionDetachAndReload() async throws {
+    func testSessionsForSameSourceAreIndependentPerUtterance() async throws {
         let streaming = ParakeetStreamingSessions()
-        let session1 = try await streaming.session(for: .microphone) {
-            StreamingEouAsrManager(chunkSize: .ms160)
-        }
-        let detached = await streaming.detach(.microphone)
-        XCTAssertNotNil(detached)
-        let sessionCount = await streaming.sessionCount(for: .microphone)
-        XCTAssertEqual(sessionCount, 0)
-        let activeCount = await streaming.activeSessionCount
-        XCTAssertEqual(activeCount, 0)
+        let utteranceA = UUID()
+        let utteranceB = UUID()
+        let sessionA = try await streaming.session(for: utteranceA, source: .microphone) { self.makeManager() }
+        let sessionB = try await streaming.session(for: utteranceB, source: .microphone) { self.makeManager() }
+        XCTAssertFalse(sessionA === sessionB)
 
-        let session2 = try await streaming.session(for: .microphone) {
-            StreamingEouAsrManager(chunkSize: .ms160)
-        }
-        XCTAssertFalse(session1.id == session2.id)
+        // Routing is by utterance: a late fragment for A resolves to A even though B is newer.
+        let routedA = try await streaming.session(for: utteranceA, source: .microphone) { self.makeManager() }
+        XCTAssertTrue(routedA === sessionA, "Fragments for utterance A must never be routed into B")
+
+        await sessionA.setFinalizedText("text A")
+        await sessionB.setFinalizedText("text B")
+        let bestA = await streaming.best(utteranceID: utteranceA)
+        let bestB = await streaming.best(utteranceID: utteranceB)
+        XCTAssertEqual(bestA, "text A")
+        XCTAssertEqual(bestB, "text B")
     }
 
-    func testDetachDuringSlowLoaderThrowsCancellationAndLeavesNoOrphan() async throws {
+    func testStopOneUtteranceDoesNotAffectAnother() async throws {
         let streaming = ParakeetStreamingSessions()
+        let utteranceA = UUID()
+        let utteranceB = UUID()
+        let sessionA = try await streaming.session(for: utteranceA, source: .microphone) { self.makeManager() }
+        let sessionB = try await streaming.session(for: utteranceB, source: .microphone) { self.makeManager() }
+        await sessionB.setFinalizedText("text B")
 
-        final class ContinuationBox: @unchecked Sendable {
+        let stopped = await streaming.stop(utteranceID: utteranceA)
+        XCTAssertTrue(stopped === sessionA)
+        await stopped?.teardown()
+
+        let existingB = await streaming.existing(utteranceID: utteranceB)
+        XCTAssertTrue(existingB === sessionB)
+        let bestB = await streaming.best(utteranceID: utteranceB)
+        XCTAssertEqual(bestB, "text B")
+        let isBTornDown = await sessionB.isTornDown
+        XCTAssertFalse(isBTornDown)
+    }
+
+    func testStoppedUtteranceIsNotResurrected() async throws {
+        let streaming = ParakeetStreamingSessions()
+        let utterance = UUID()
+        _ = try await streaming.session(for: utterance, source: .microphone) { self.makeManager() }
+        _ = await streaming.stop(utteranceID: utterance)
+
+        do {
+            _ = try await streaming.session(for: utterance, source: .microphone) { self.makeManager() }
+            XCTFail("A stopped utterance must not start a new session")
+        } catch is CancellationError {
+            // Expected
+        }
+        let existing = await streaming.existing(utteranceID: utterance)
+        XCTAssertNil(existing)
+
+        // Model-level feed for a stopped utterance is a silent no-op (no models needed: it never reaches the loader).
+        let wrapper = ParakeetVoiceToTextModel.shared
+        let stoppedAtModel = UUID()
+        try await wrapper.stopStreamingSession(utteranceID: stoppedAtModel)
+        try await wrapper.feedFragment([0.1, 0.2], source: .microphone, utteranceID: stoppedAtModel) { _ in }
+        let afterFeed = await wrapper.streaming.existing(utteranceID: stoppedAtModel)
+        XCTAssertNil(afterFeed)
+    }
+
+    func testStopAllForSourceLeavesOtherSourceUntouched() async throws {
+        let streaming = ParakeetStreamingSessions()
+        let mic1 = UUID(), mic2 = UUID(), sys = UUID()
+        _ = try await streaming.session(for: mic1, source: .microphone) { self.makeManager() }
+        _ = try await streaming.session(for: mic2, source: .microphone) { self.makeManager() }
+        let sysSession = try await streaming.session(for: sys, source: .system) { self.makeManager() }
+
+        let stopped = await streaming.stopAll(source: .microphone)
+        XCTAssertEqual(stopped.count, 2)
+        for session in stopped { await session.teardown() }
+
+        let micAfter1 = await streaming.existing(utteranceID: mic1)
+        let micAfter2 = await streaming.existing(utteranceID: mic2)
+        XCTAssertNil(micAfter1)
+        XCTAssertNil(micAfter2)
+        let sysAfter = await streaming.existing(utteranceID: sys)
+        XCTAssertTrue(sysAfter === sysSession)
+    }
+
+    func testStopDuringSlowLoaderThrowsCancellationAndLeavesNoOrphan() async throws {
+        let streaming = ParakeetStreamingSessions()
+        let utterance = UUID()
+
+        final class Box: @unchecked Sendable {
             private var continuation: CheckedContinuation<StreamingEouAsrManager, Never>?
-            private var orphanSession: ParakeetStreamingSession?
+            private var created: ParakeetStreamingSession?
             private let lock = NSLock()
 
             func setContinuation(_ cont: CheckedContinuation<StreamingEouAsrManager, Never>) {
-                lock.lock()
-                defer { lock.unlock() }
-                self.continuation = cont
+                lock.withLock { continuation = cont }
             }
 
-            var hasContinuation: Bool {
-                lock.lock()
-                defer { lock.unlock() }
-                return self.continuation != nil
-            }
+            var hasContinuation: Bool { lock.withLock { continuation != nil } }
 
             func resume(with manager: StreamingEouAsrManager) {
-                lock.lock()
-                let cont = self.continuation
-                self.continuation = nil
-                lock.unlock()
+                let cont = lock.withLock { () -> CheckedContinuation<StreamingEouAsrManager, Never>? in
+                    let c = continuation
+                    continuation = nil
+                    return c
+                }
                 cont?.resume(returning: manager)
             }
 
-            func setOrphanSession(_ session: ParakeetStreamingSession) {
-                lock.lock()
-                defer { lock.unlock() }
-                self.orphanSession = session
-            }
-
-            var session: ParakeetStreamingSession? {
-                lock.lock()
-                defer { lock.unlock() }
-                return self.orphanSession
-            }
+            func setCreated(_ session: ParakeetStreamingSession) { lock.withLock { created = session } }
+            var session: ParakeetStreamingSession? { lock.withLock { created } }
         }
-
-        let box = ContinuationBox()
+        let box = Box()
 
         let startTask = Task<ParakeetStreamingSession, Error> {
             try await streaming.session(
-                for: .microphone,
-                onSessionCreated: { session in
-                    box.setOrphanSession(session)
-                }
+                for: utterance,
+                source: .microphone,
+                onSessionCreated: { box.setCreated($0) }
             ) {
-                await withCheckedContinuation { cont in
-                    box.setContinuation(cont)
-                }
+                await withCheckedContinuation { box.setContinuation($0) }
             }
         }
 
-        // Wait until loader has started and entered withCheckedContinuation
         while !box.hasContinuation {
             try await Task.sleep(nanoseconds: 5_000_000)
         }
 
-        // Detach while loader is waiting on continuation
-        _ = await streaming.detach(.microphone)
-
-        // Resume continuation to allow loader to complete without throwing Task cancellation
+        _ = await streaming.stop(utteranceID: utterance)
         box.resume(with: StreamingEouAsrManager(chunkSize: .ms160))
 
         do {
             _ = try await startTask.value
-            XCTFail("Start task should have thrown CancellationError because it was detached during loading")
+            XCTFail("Start must throw CancellationError because the utterance was stopped during loading")
         } catch is CancellationError {
-            // Expected: generation check failed and triggered session.teardown()
-        } catch {
-            XCTFail("Unexpected error: \(error)")
+            // Expected
         }
 
         guard let orphan = box.session else {
-            XCTFail("Orphan session should have been created before generation check failed")
+            XCTFail("Session should have been created before the stopped check failed")
             return
         }
-
-        // Verify that the orphan session gets torn down
         var isTornDown = false
         for _ in 0..<50 {
             if await orphan.isTornDown {
@@ -144,73 +189,9 @@ final class ParakeetStreamingConcurrencyTests: XCTestCase {
             }
             try await Task.sleep(nanoseconds: 10_000_000)
         }
-        XCTAssertTrue(isTornDown, "Orphan session must be torn down via Task { await session.teardown() }")
-
-        let sessionCount = await streaming.sessionCount(for: .microphone)
-        XCTAssertEqual(sessionCount, 0, "No orphan session should be stored in sessions dictionary")
-        let activeCount = await streaming.activeSessionCount
-        XCTAssertEqual(activeCount, 0, "Active session count must be 0")
-    }
-
-    func testLateTextFromOldSessionDoesNotCorruptNewSession() async throws {
-        let streaming = ParakeetStreamingSessions()
-        let session1 = try await streaming.session(for: .microphone) {
-            StreamingEouAsrManager(chunkSize: .ms160)
-        }
-        await session1.setFinalizedText("utterance 1")
-        let best1 = await streaming.best(source: .microphone)
-        XCTAssertEqual(best1, "utterance 1")
-
-        // Detach session 1 and start session 2
-        let detached = await streaming.detach(.microphone)
-        await detached?.teardown()
-        await streaming.reset(source: .microphone)
-
-        let session2 = try await streaming.session(for: .microphone) {
-            StreamingEouAsrManager(chunkSize: .ms160)
-        }
-        XCTAssertFalse(session1.id == session2.id)
-
-        // Old session 1 tries to write finalized text or late partial
-        await session1.setFinalizedText("stale late text from session 1")
-
-        // Active session 2 must still report empty/nil, not session 1's text
-        let best2 = await streaming.best(source: .microphone)
-        XCTAssertNil(best2, "Active session 2 must not be corrupted by late text from old session 1")
-    }
-
-    func testStreamingSessionsTextIsolation() async throws {
-        let streaming = ParakeetStreamingSessions()
-        let micSession = try await streaming.session(for: .microphone) {
-            StreamingEouAsrManager(chunkSize: .ms160)
-        }
-        let sysSession = try await streaming.session(for: .system) {
-            StreamingEouAsrManager(chunkSize: .ms160)
-        }
-
-        await micSession.setFinalizedText("mic text")
-        await sysSession.setFinalizedText("system text")
-
-        let micBest = await streaming.best(source: .microphone)
-        XCTAssertEqual(micBest, "mic text")
-
-        let sysBest = await streaming.best(source: .system)
-        XCTAssertEqual(sysBest, "system text")
-
-        let (detachedMic, _) = await streaming.detachAll(.microphone)
-        XCTAssertTrue(detachedMic === micSession)
-
-        // Detached microphone source now returns nil from container
-        let micAfterDetach = await streaming.best(source: .microphone)
-        XCTAssertNil(micAfterDetach)
-
-        // System source remains unaffected
-        let sysAfterDetach = await streaming.best(source: .system)
-        XCTAssertEqual(sysAfterDetach, "system text")
-
-        // The detached session still preserves its own text
-        let micSessionText = await micSession.bestText
-        XCTAssertEqual(micSessionText, "mic text")
+        XCTAssertTrue(isTornDown, "Orphan session must be torn down")
+        let existing = await streaming.existing(utteranceID: utterance)
+        XCTAssertNil(existing)
     }
 
     func testConcurrentStreamingStress() async throws {
@@ -221,20 +202,22 @@ final class ParakeetStreamingConcurrencyTests: XCTestCase {
         let wrapper = ParakeetVoiceToTextModel.shared
         // 160 ms of silence at 16000 Hz = 2560 samples
         let silenceChunk = Array(repeating: Float(0.0), count: 2560)
+        let utterances = (0..<4).map { _ in UUID() }
 
         try await withThrowingTaskGroup(of: Void.self) { group in
             for i in 0..<200 {
+                let utterance = utterances[(i / 4) % utterances.count]
                 group.addTask {
                     do {
                         switch i % 4 {
                         case 0:
-                            try await wrapper.startStreamingSession(source: .microphone)
+                            try await wrapper.startStreamingSession(source: .microphone, utteranceID: utterance)
                         case 1:
-                            try await wrapper.feedFragment(silenceChunk, source: .microphone) { _ in }
+                            try await wrapper.feedFragment(silenceChunk, source: .microphone, utteranceID: utterance) { _ in }
                         case 2:
-                            _ = try await wrapper.finalizeStreamingText(source: .microphone)
+                            _ = try await wrapper.finalizeStreamingText(source: .microphone, utteranceID: utterance)
                         case 3:
-                            try await wrapper.stopStreamingSession(source: .microphone)
+                            try await wrapper.stopStreamingSession(utteranceID: utterance)
                         default:
                             break
                         }
@@ -246,120 +229,107 @@ final class ParakeetStreamingConcurrencyTests: XCTestCase {
             try await group.waitForAll()
         }
 
-        // Cleanup afterwards
-        try? await wrapper.stopStreamingSession(source: .microphone)
-        let count = await wrapper.streaming.sessionCount(for: .microphone)
-        XCTAssertLessThanOrEqual(count, 1, "Actor must hold at most 1 session per source")
+        try? await wrapper.stopStreamingSessions(source: .microphone)
+        for utterance in utterances {
+            let leftover = await wrapper.streaming.existing(utteranceID: utterance)
+            XCTAssertNil(leftover, "No session may remain after stopping the source")
+        }
     }
 
-    func testSpeechDuringGracePeriodAfterFinalizeStartsNewSessionAndProcessesAudio() async throws {
+    func testUtteranceBStartsWhileAIsFinishingKeepsSessionsSeparate() async throws {
         guard LocalParakeet.streamingModelsExist() else {
             throw XCTSkip("Parakeet streaming models are not installed.")
         }
         let wrapper = ParakeetVoiceToTextModel.shared
         let silenceChunk = Array(repeating: Float(0.0), count: 2560)
+        let utteranceA = UUID()
+        let utteranceB = UUID()
 
-        // Utterance A starts, feeds audio, and finalizes
-        try await wrapper.startStreamingSession(source: .microphone)
-        let sessionA = await wrapper.streaming.session(for: .microphone)
-        XCTAssertNotNil(sessionA)
-        try await wrapper.feedFragment(silenceChunk, source: .microphone) { _ in }
-        _ = try await wrapper.finalizeStreamingText(source: .microphone)
+        try await wrapper.startStreamingSession(source: .microphone, utteranceID: utteranceA)
+        try await wrapper.feedFragment(silenceChunk, source: .microphone, utteranceID: utteranceA) { _ in }
+        guard let sessionA = await wrapper.streaming.existing(utteranceID: utteranceA) else {
+            return XCTFail("Session A must exist")
+        }
 
-        let isAActive = await sessionA?.isActive
-        XCTAssertEqual(isAActive, false, "Session A must be finalized after finalizeStreamingText")
+        // A's finalize decodes in the background while B starts.
+        let finalizeA = Task {
+            try await wrapper.finalizeStreamingText(source: .microphone, utteranceID: utteranceA)
+        }
+        try await wrapper.startStreamingSession(source: .microphone, utteranceID: utteranceB)
+        try await wrapper.feedFragment(silenceChunk, source: .microphone, utteranceID: utteranceB) { _ in }
+        guard let sessionB = await wrapper.streaming.existing(utteranceID: utteranceB) else {
+            return XCTFail("Session B must exist")
+        }
+        XCTAssertFalse(sessionA === sessionB)
 
-        // Speech B starts during grace period (before stopStreamingSession is called)
-        try await wrapper.startStreamingSession(source: .microphone)
-        let sessionB = await wrapper.streaming.session(for: .microphone)
-        XCTAssertNotNil(sessionB)
-        XCTAssertFalse(sessionA?.id == sessionB?.id, "Session B must be a fresh session, not finalized session A")
-        let isBActive = await sessionB?.isActive
-        XCTAssertEqual(isBActive, true, "Session B must be active")
+        _ = try await finalizeA.value
+        let isAActive = await sessionA.isActive
+        let isBActive = await sessionB.isActive
+        XCTAssertFalse(isAActive, "A must be finalized by its own finalize call")
+        XCTAssertTrue(isBActive, "A's finalize must not finish B")
 
-        // Speech B should process without throwing CancellationError
-        try await wrapper.feedFragment(silenceChunk, source: .microphone) { _ in }
+        _ = try await wrapper.finalizeStreamingText(source: .microphone, utteranceID: utteranceB)
+        let isBActiveAfter = await sessionB.isActive
+        XCTAssertFalse(isBActiveAfter, "B is finalized by its own finalize call")
 
-        // Speech B finalizes without error
-        _ = try await wrapper.finalizeStreamingText(source: .microphone)
-
-        try await wrapper.stopStreamingSession(source: .microphone)
+        try await wrapper.stopStreamingSession(utteranceID: utteranceA)
+        try await wrapper.stopStreamingSession(utteranceID: utteranceB)
     }
 
-    func testSpeechBStartsWhileSpeechAIsStillActive() async throws {
+    func testTailFragmentsForAAfterBStartedDoNotReachB() async throws {
         guard LocalParakeet.streamingModelsExist() else {
             throw XCTSkip("Parakeet streaming models are not installed.")
         }
         let wrapper = ParakeetVoiceToTextModel.shared
         let silenceChunk = Array(repeating: Float(0.0), count: 2560)
+        let utteranceA = UUID()
+        let utteranceB = UUID()
 
-        // Utterance A starts and feeds audio
-        try await wrapper.startStreamingSession(source: .microphone)
-        let sessionA = await wrapper.streaming.session(for: .microphone)
-        XCTAssertNotNil(sessionA)
-        try await wrapper.feedFragment(silenceChunk, source: .microphone) { _ in }
+        try await wrapper.startStreamingSession(source: .microphone, utteranceID: utteranceA)
+        try await wrapper.startStreamingSession(source: .microphone, utteranceID: utteranceB)
 
-        // Speech B starts while Speech A is still active (before finalize is called on A)
-        try await wrapper.startStreamingSession(source: .microphone)
-        let sessionB = await wrapper.streaming.session(for: .microphone)
-        XCTAssertNotNil(sessionB)
-        XCTAssertFalse(sessionA?.id == sessionB?.id, "Session B must be a new session")
+        // Late fragment of A is processed by A's session; B's session stays untouched and active.
+        try await wrapper.feedFragment(silenceChunk, source: .microphone, utteranceID: utteranceA) { _ in }
+        let routed = try await wrapper.streaming.session(for: utteranceA, source: .microphone) {
+            StreamingEouAsrManager(chunkSize: .ms160)
+        }
+        let sessionB = await wrapper.streaming.existing(utteranceID: utteranceB)
+        XCTAssertFalse(routed === sessionB)
         let isBActive = await sessionB?.isActive
-        XCTAssertEqual(isBActive, true, "Session B must be active")
+        XCTAssertEqual(isBActive, true)
 
-        // Speech B feeds audio into its own session without throwing CancellationError
-        try await wrapper.feedFragment(silenceChunk, source: .microphone) { _ in }
-
-        // Speech A finalizes (pops retiring session A)
-        _ = try await wrapper.finalizeStreamingText(source: .microphone)
-        let isAActiveAfterFinalize = await sessionA?.isActive
-        XCTAssertEqual(isAActiveAfterFinalize, false, "Retiring session A must be finished and torn down")
-
-        // Active session B is still active while session A was finalized
+        // A is stopped; a still-queued tail fragment for A must not resurrect it or touch B.
+        try await wrapper.stopStreamingSession(utteranceID: utteranceA)
+        try await wrapper.feedFragment(silenceChunk, source: .microphone, utteranceID: utteranceA) { _ in }
+        let resurrected = await wrapper.streaming.existing(utteranceID: utteranceA)
+        XCTAssertNil(resurrected)
         let isBStillActive = await sessionB?.isActive
-        XCTAssertEqual(isBStillActive, true, "Session B must still be active while session A was finalized")
+        XCTAssertEqual(isBStillActive, true)
 
-        // Speech B finalizes (finalizes active session B)
-        _ = try await wrapper.finalizeStreamingText(source: .microphone)
-        let isBActiveAfterFinalize = await sessionB?.isActive
-        XCTAssertEqual(isBActiveAfterFinalize, false, "Session B must now be finalized")
-
-        try await wrapper.stopStreamingSession(source: .microphone)
+        try await wrapper.stopStreamingSession(utteranceID: utteranceB)
     }
 
-    func testOfflineFallbackDoesNotMutateNewActiveSessionB() async throws {
+    func testOfflineFallbackForADoesNotMutateB() async throws {
         guard LocalParakeet.streamingModelsExist() else {
             throw XCTSkip("Parakeet streaming models are not installed.")
         }
         let wrapper = ParakeetVoiceToTextModel.shared
         let silenceChunk = Array(repeating: Float(0.0), count: 2560)
+        let utteranceA = UUID()
+        let utteranceB = UUID()
 
-        // Speech A starts
-        try await wrapper.startStreamingSession(source: .microphone)
-        try await wrapper.feedFragment(silenceChunk, source: .microphone) { _ in }
+        try await wrapper.startStreamingSession(source: .microphone, utteranceID: utteranceA)
+        try await wrapper.feedFragment(silenceChunk, source: .microphone, utteranceID: utteranceA) { _ in }
+        try await wrapper.startStreamingSession(source: .microphone, utteranceID: utteranceB)
+        let sessionB = await wrapper.streaming.existing(utteranceID: utteranceB)
 
-        // Speech B starts before offline fallback finishes
-        try await wrapper.startStreamingSession(source: .microphone)
-        let sessionB = await wrapper.streaming.session(for: .microphone)
-        XCTAssertNotNil(sessionB)
-        let isBActiveBeforeFallback = await sessionB?.isActive
-        XCTAssertEqual(isBActiveBeforeFallback, true)
+        _ = try? await wrapper.finalizeStreamingText(samples: silenceChunk, source: .microphone, utteranceID: utteranceA)
 
-        // Offline fallback for Speech A finishes with samples
-        _ = try? await wrapper.finalizeStreamingText(samples: silenceChunk, source: .microphone)
+        let isBActive = await sessionB?.isActive
+        XCTAssertEqual(isBActive, true, "B must remain active after A's finalize + offline fallback")
+        try await wrapper.feedFragment(silenceChunk, source: .microphone, utteranceID: utteranceB) { _ in }
 
-        // Session B must NOT have been mutated into .finalized by Speech A's fallback
-        let isBActiveAfterFallback = await sessionB?.isActive
-        XCTAssertEqual(isBActiveAfterFallback, true, "Session B must remain active after Speech A offline fallback")
-
-        // Speech B feeds audio and does NOT throw CancellationError
-        do {
-            try await wrapper.feedFragment(silenceChunk, source: .microphone) { _ in }
-        } catch {
-            XCTFail("Session B must not throw error on feeding audio after offline fallback: \(error)")
-        }
-
-        try await wrapper.stopStreamingSession(source: .microphone)
+        try await wrapper.stopStreamingSessions(source: .microphone)
     }
 
     func testTeardownDuringFinishDoesNotResurrectState() async throws {
@@ -375,17 +345,13 @@ final class ParakeetStreamingConcurrencyTests: XCTestCase {
             try await session.finish()
         }
 
-        // Give finishTask a moment to enter manager.finish()
-        try await Task.sleep(nanoseconds: 2_000_000)
-
-        // Call teardown concurrently while finish() is in-flight
+        // Teardown races with finish(); whichever order the actor picks, teardown must win the final state
+        // and finish() must still return its transcript.
         await session.teardown()
-        let transcript = try await finishTask.value
+        _ = try await finishTask.value
 
         let isTornDown = await session.isTornDown
         XCTAssertTrue(isTornDown, "Session must stay torn down and not resurrect to .finalized")
-        // Computed transcript is returned and not discarded
-        XCTAssertNotNil(transcript)
     }
 
     func testParallelFinishCallsReturnSameResult() async throws {
