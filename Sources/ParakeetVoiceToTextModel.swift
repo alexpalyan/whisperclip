@@ -20,6 +20,7 @@ actor ParakeetStreamingSession {
     private let manager: StreamingEouAsrManager
     private(set) var state: State = .active
     private var inFlightOperation: Task<Void, Never>?
+    private var finishTask: Task<String, Error>?
     private var latestText: String = ""
     private var finalizedText: String? = nil
     private var currentTokenCallback: (@MainActor @Sendable (String) -> Void)?
@@ -136,7 +137,9 @@ actor ParakeetStreamingSession {
         case .tornDown:
             return finalizedText ?? latestText
         case .finishing:
-            _ = await inFlightOperation?.result
+            if let finishTask {
+                return (try? await finishTask.value) ?? finalizedText ?? latestText
+            }
             return finalizedText ?? latestText
         case .active:
             state = .finishing
@@ -146,14 +149,24 @@ actor ParakeetStreamingSession {
                 _ = await previous?.result
                 return try await manager.finish().trimmingCharacters(in: .whitespacesAndNewlines)
             }
+            self.finishTask = task
             inFlightOperation = Task { _ = await task.result }
-            let transcript = try await task.value
-            if !transcript.isEmpty {
-                self.finalizedText = transcript
-                self.latestText = transcript
+            do {
+                let transcript = try await task.value
+                if state == .finishing {
+                    if !transcript.isEmpty {
+                        self.finalizedText = transcript
+                        self.latestText = transcript
+                    }
+                    self.state = .finalized(self.finalizedText ?? self.latestText)
+                }
+                return self.finalizedText ?? self.latestText
+            } catch {
+                if state == .finishing {
+                    self.state = .tornDown
+                }
+                throw error
             }
-            self.state = .finalized(self.finalizedText ?? self.latestText)
-            return self.finalizedText ?? self.latestText
         }
     }
 
@@ -170,6 +183,9 @@ actor ParakeetStreamingSession {
 
         if case .finalized = previousState {
             // Already finished
+        } else if case .finishing = previousState {
+            // Finish was in-flight and called manager.finish() via inFlightOperation above.
+            // Do not call manager.finish() again.
         } else {
             _ = try? await manager.finish()
         }
@@ -204,6 +220,21 @@ actor ParakeetStreamingSessions {
         return nil
     }
 
+    /// Prepares for a new utterance session on the given source.
+    /// If an existing session is not active (finalized, finishing, or torn down),
+    /// it is removed and torn down, and any cached finalized text is cleared.
+    func prepareForNewSession(source: AudioSource) async {
+        if let existing = sessions[source] {
+            if await !existing.isActive {
+                sessions.removeValue(forKey: source)
+                lastFinalizedText[source] = nil
+                Task { await existing.teardown() }
+            }
+        } else {
+            lastFinalizedText[source] = nil
+        }
+    }
+
     func session(
         for source: AudioSource,
         model: ParakeetVoiceToTextModel? = nil,
@@ -211,7 +242,14 @@ actor ParakeetStreamingSessions {
         loader: @escaping @Sendable () async throws -> StreamingEouAsrManager
     ) async throws -> ParakeetStreamingSession {
         if let existing = sessions[source] {
-            return existing
+            if await existing.isActive {
+                return existing
+            }
+            // Existing session is not active (.finalized, .finishing, or .tornDown).
+            // Detach and tear it down, and clear lastFinalizedText, so a fresh active session is created.
+            sessions.removeValue(forKey: source)
+            lastFinalizedText[source] = nil
+            Task { await existing.teardown() }
         }
         if let inFlight = starting[source] {
             return try await inFlight.value
@@ -231,7 +269,7 @@ actor ParakeetStreamingSessions {
                     onSessionCreated: onSessionCreated
                 )
             } catch {
-                await self.cleanupFailedStart(source: source, generation: generation)
+                self.cleanupFailedStart(source: source, generation: generation)
                 throw error
             }
         }
@@ -259,6 +297,7 @@ actor ParakeetStreamingSessions {
         onSessionCreated?(session)
         await session.setupCallbacks(model: model)
         sessions[source] = session
+        lastFinalizedText[source] = nil
         starting[source] = nil
         return session
     }
@@ -431,6 +470,7 @@ final class ParakeetVoiceToTextModel: VoiceToTextProtocol, @unchecked Sendable {
     }
 
     func startStreamingSession(source: AudioSource) async throws {
+        await streaming.prepareForNewSession(source: source)
         _ = try await getOrStartSession(for: source)
     }
 
@@ -456,12 +496,12 @@ final class ParakeetVoiceToTextModel: VoiceToTextProtocol, @unchecked Sendable {
         onToken: @escaping @MainActor @Sendable (String) -> Void
     ) async throws {
         guard !samples.isEmpty else { return }
-        let session = try await getOrStartSession(for: source)
-        await session.setTokenCallback(onToken)
         do {
+            let session = try await getOrStartSession(for: source)
+            await session.setTokenCallback(onToken)
             try await session.process(samples: samples)
         } catch is CancellationError {
-            // Session was stopped while fragment was in flight
+            // Session was stopped or start cancelled while fragment was being processed
         }
     }
 
@@ -470,24 +510,23 @@ final class ParakeetVoiceToTextModel: VoiceToTextProtocol, @unchecked Sendable {
     }
 
     func finalizeStreamingText(source: AudioSource) async throws -> String? {
+        if let session = await streaming.session(for: source) {
+            let transcript: String
+            do {
+                transcript = try await session.finish()
+            } catch is CancellationError {
+                return await bestStreamingText(source: source)
+            }
+
+            if !transcript.isEmpty {
+                await streaming.setFinalized(transcript, for: source)
+                return transcript
+            }
+            return await bestStreamingText(source: source)
+        }
+
         if let finalized = await streaming.finalized(source: source) {
             return finalized
-        }
-
-        guard let session = await streaming.session(for: source) else {
-            return await bestStreamingText(source: source)
-        }
-
-        let transcript: String
-        do {
-            transcript = try await session.finish()
-        } catch is CancellationError {
-            return await bestStreamingText(source: source)
-        }
-
-        if !transcript.isEmpty {
-            await streaming.setFinalized(transcript, for: source)
-            return transcript
         }
 
         return await bestStreamingText(source: source)

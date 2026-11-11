@@ -236,4 +236,67 @@ final class ParakeetStreamingConcurrencyTests: XCTestCase {
         let count = await wrapper.streaming.sessionCount(for: .microphone)
         XCTAssertLessThanOrEqual(count, 1, "Actor must hold at most 1 session per source")
     }
+
+    func testSpeechDuringGracePeriodAfterFinalizeStartsNewSessionAndProcessesAudio() async throws {
+        let streaming = ParakeetStreamingSessions()
+
+        // Utterance A
+        let sessionA = try await streaming.session(for: .microphone) {
+            StreamingEouAsrManager(chunkSize: .ms160)
+        }
+        await sessionA.setFinalizedText("Segment A text")
+        await streaming.setFinalized("Segment A text", for: .microphone)
+        let isAActive = await sessionA.isActive
+        XCTAssertFalse(isAActive)
+
+        // Speech B starts during grace period (before stopStreamingSession is called)
+        let sessionB = try await streaming.session(for: .microphone) {
+            StreamingEouAsrManager(chunkSize: .ms160)
+        }
+        XCTAssertFalse(sessionA.id == sessionB.id, "A new session must be created for speech B, not the finalized session A")
+        let isBActive = await sessionB.isActive
+        XCTAssertTrue(isBActive, "New session B must be active")
+
+        // sessionB should be able to process without throwing CancellationError
+        let silenceChunk = Array(repeating: Float(0.0), count: 2560)
+        do {
+            try await sessionB.process(samples: silenceChunk)
+        } catch is CancellationError {
+            XCTFail("Active session B process must not throw CancellationError")
+        } catch {
+            // Expected uninitialized error from FluidAudio manager when models aren't loaded in unit tests
+        }
+
+        // Finalized text on streaming container must NOT return segment A text during segment B
+        let candidate = await streaming.finalized(source: .microphone)
+        XCTAssertNil(candidate, "finalized(source:) must not return Segment A text while Session B is active")
+    }
+
+    func testTeardownDuringFinishDoesNotResurrectState() async throws {
+        let session = ParakeetStreamingSession(source: .microphone, manager: StreamingEouAsrManager(chunkSize: .ms160))
+
+        // Launch finish task
+        let finishTask = Task {
+            try await session.finish()
+        }
+
+        // Call teardown concurrently
+        await session.teardown()
+        _ = try? await finishTask.value
+
+        let isTornDown = await session.isTornDown
+        XCTAssertTrue(isTornDown, "Session must stay torn down and not resurrect to .finalized")
+    }
+
+    func testParallelFinishCallsReturnSameResult() async throws {
+        let session = ParakeetStreamingSession(source: .microphone, manager: StreamingEouAsrManager(chunkSize: .ms160))
+        await session.setFinalizedText("Final transcript")
+
+        async let res1 = session.finish()
+        async let res2 = session.finish()
+
+        let (t1, t2) = try await (res1, res2)
+        XCTAssertEqual(t1, "Final transcript")
+        XCTAssertEqual(t2, "Final transcript")
+    }
 }
