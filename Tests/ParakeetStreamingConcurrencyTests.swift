@@ -56,27 +56,95 @@ final class ParakeetStreamingConcurrencyTests: XCTestCase {
 
     func testDetachDuringSlowLoaderThrowsCancellationAndLeavesNoOrphan() async throws {
         let streaming = ParakeetStreamingSessions()
-        let startTask = Task<ParakeetStreamingSession, Error> {
-            try await streaming.session(for: .microphone) {
-                try await Task.sleep(nanoseconds: 100_000_000)
-                return StreamingEouAsrManager(chunkSize: .ms160)
+
+        final class ContinuationBox: @unchecked Sendable {
+            private var continuation: CheckedContinuation<StreamingEouAsrManager, Never>?
+            private var orphanSession: ParakeetStreamingSession?
+            private let lock = NSLock()
+
+            func setContinuation(_ cont: CheckedContinuation<StreamingEouAsrManager, Never>) {
+                lock.lock()
+                defer { lock.unlock() }
+                self.continuation = cont
+            }
+
+            var hasContinuation: Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                return self.continuation != nil
+            }
+
+            func resume(with manager: StreamingEouAsrManager) {
+                lock.lock()
+                let cont = self.continuation
+                self.continuation = nil
+                lock.unlock()
+                cont?.resume(returning: manager)
+            }
+
+            func setOrphanSession(_ session: ParakeetStreamingSession) {
+                lock.lock()
+                defer { lock.unlock() }
+                self.orphanSession = session
+            }
+
+            var session: ParakeetStreamingSession? {
+                lock.lock()
+                defer { lock.unlock() }
+                return self.orphanSession
             }
         }
 
-        // Give the task a moment to enter loader
-        try await Task.sleep(nanoseconds: 10_000_000)
+        let box = ContinuationBox()
 
-        // Detach while loader is still running
+        let startTask = Task<ParakeetStreamingSession, Error> {
+            try await streaming.session(
+                for: .microphone,
+                onSessionCreated: { session in
+                    box.setOrphanSession(session)
+                }
+            ) {
+                await withCheckedContinuation { cont in
+                    box.setContinuation(cont)
+                }
+            }
+        }
+
+        // Wait until loader has started and entered withCheckedContinuation
+        while !box.hasContinuation {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+
+        // Detach while loader is waiting on continuation
         _ = await streaming.detach(.microphone)
+
+        // Resume continuation to allow loader to complete without throwing Task cancellation
+        box.resume(with: StreamingEouAsrManager(chunkSize: .ms160))
 
         do {
             _ = try await startTask.value
             XCTFail("Start task should have thrown CancellationError because it was detached during loading")
         } catch is CancellationError {
-            // Expected
+            // Expected: generation check failed and triggered session.teardown()
         } catch {
             XCTFail("Unexpected error: \(error)")
         }
+
+        guard let orphan = box.session else {
+            XCTFail("Orphan session should have been created before generation check failed")
+            return
+        }
+
+        // Verify that the orphan session gets torn down
+        var isTornDown = false
+        for _ in 0..<50 {
+            if await orphan.isTornDown {
+                isTornDown = true
+                break
+            }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(isTornDown, "Orphan session must be torn down via Task { await session.teardown() }")
 
         let sessionCount = await streaming.sessionCount(for: .microphone)
         XCTAssertEqual(sessionCount, 0, "No orphan session should be stored in sessions dictionary")
